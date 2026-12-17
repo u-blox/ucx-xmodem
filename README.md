@@ -119,11 +119,12 @@ messages**. The only intentional difference is the program name in the usage
 banner.
 
 ```text
-Usage: xmodem.exe        [--debug|-d] <port> <firmware_file> [baud_rate]
-       python xmodem.py  [--debug|-d] <port> <firmware_file> [baud_rate]
+Usage: xmodem.exe        [--debug|-d] [--windowed|-w] <port> <firmware_file> [baud_rate]
+       python xmodem.py  [--debug|-d] [--windowed|-w] <port> <firmware_file> [baud_rate]
 
 Options:
-  --debug,   -d   Verbose protocol logging for troubleshooting
+  --debug,    -d  Verbose protocol logging for troubleshooting
+  --windowed, -w  Windowed XMODEM-1K through the bootloader, see below
   --version, -v   Print tool version and exit
 ```
 
@@ -226,6 +227,36 @@ Key implementation choices:
 - **Up to 10 retries per block.** A failed block is re-sent unchanged.
 - **Pre-block-2 input flush** clears any residual bytes the bootloader
   emitted after the long block-1 wait.
+
+### Windowed XMODEM (`--windowed`)
+
+Plain XMODEM waits for the ACK of each block before it sends the next one, so
+each block also costs a round trip through the USB UART of the PC. Bootloaders
+with the `w` command accept a window of unacknowledged blocks instead, which
+makes the update considerably faster at high baud rates. The protocol is
+described in
+[WINDOWED_XMODEM.md](https://github.com/u-blox/u-connectClient/blob/master/docs/WINDOWED_XMODEM.md)
+of u-blox/u-connectClient.
+
+With `--windowed` the tools:
+
+1. Enter the bootloader command line with `AT+USYBL=<baud>` instead of
+   `AT+USYFWUS=<baud>` and wait for the `> ` prompt.
+2. Send `w`. The bootloader answers `W<window>` and `C`; the tool then keeps up
+   to `<window>` blocks unacknowledged. Block 1 is sent alone, as it starts the
+   flash erase.
+3. Fall back to plain XMODEM-1K (`x`) if the bootloader answers `ERROR` to `w`.
+4. Wait for `OK` and the prompt after the transfer, and restart the module with
+   `q`. `ERROR` means that the bootloader rejected the image.
+
+Replies carry the block number: `ACK <n> <0xFF - n>` acknowledges all blocks up
+to `n`, `NAK <n> <0xFF - n>` asks the tool to resend from block `n`. The tool
+gives up with `CAN CAN CAN` after 10 NAKs or timeouts in a row.
+
+`test_xmodem.py` runs the Python sender against a simulated bootloader
+(`python -m unittest test_xmodem`): a bad block, a lost ACK, block numbers that
+wrap after 255, the fallback, NAKs until it gives up, a cancel and a rejected
+image. The windowed mode of both tools has not been run on hardware yet.
 
 ---
 
