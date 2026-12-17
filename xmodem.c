@@ -11,12 +11,19 @@
  *
  * Usage: xmodem.exe COM3 firmware.bin [115200]
  *        xmodem.exe --windowed COM3 firmware.bin [921600]
+ *        xmodem.exe --bootloader COM3 firmware.bin [921600]
  *
  * --windowed uses the windowed XMODEM-1K transfer of the bootloader command
  * line ('w' command, entered with AT+USYBL), which does not wait for the ACK
  * of each frame, and plain XMODEM-1K ('x') if the bootloader does not support
  * it. See
  * https://github.com/u-blox/u-connectClient/blob/master/docs/WINDOWED_XMODEM.md
+ *
+ * --bootloader is for a module that is already at the '>' prompt of the
+ * bootloader command line, entered with SWITCH_1 and SWITCH_2 pressed during
+ * reset. No AT command is sent, so it does not need u-connectXpress to run on
+ * the module. The prompt is also detected without the option when the module
+ * answers AT with it.
  */
 
 /* Tool version. Kept in sync with the u-connectXpress user guide and the
@@ -523,26 +530,65 @@ static bool xmodem_send_windowed(HANDLE hSerial, const char* filename, unsigned 
     return false;
 }
 
-// Send the file through the bootloader CLI, entered with AT+USYBL: windowed
-// XMODEM-1K ('w') with the window that the bootloader reports, or XMODEM-1K
-// ('x') if the bootloader answers ERROR to 'w'. The module is restarted with
-// 'q' when the bootloader accepts the image.
-static bool xmodem_send_file_cli(HANDLE hSerial, const char* filename) {
+// Send CR until the bootloader CLI answers with its prompt.
+static bool cli_prompt(HANDLE hSerial) {
     // The first CR may hit a stray byte and give ERROR before the prompt
-    if (cli_command(hSerial, "\r", "> ", CLI_TIMEOUT_MS) < 0 &&
-        cli_command(hSerial, "\r", "> ", CLI_TIMEOUT_MS) < 0) {
+    return cli_command(hSerial, "\r", "> ", CLI_TIMEOUT_MS) >= 0 ||
+           cli_command(hSerial, "\r", "> ", CLI_TIMEOUT_MS) >= 0;
+}
+
+// Change the baud rate in-place (no close/reopen to avoid DTR/RTS toggle resetting the module)
+static bool set_baud_rate(HANDLE hSerial, DWORD baud_rate) {
+    DCB dcb = {0};
+    dcb.DCBlength = sizeof(dcb);
+    GetCommState(hSerial, &dcb);
+    dcb.BaudRate = baud_rate;
+    if (!SetCommState(hSerial, &dcb)) {
+        printf("Error: Could not change baud rate to %lu\n", baud_rate);
+        return false;
+    }
+    serial_flush_input(hSerial);
+    return true;
+}
+
+// Send the file through the bootloader CLI, entered with AT+USYBL or with
+// SWITCH_1 and SWITCH_2: windowed XMODEM-1K ('w') with the window that the
+// bootloader reports, or XMODEM-1K ('x') if windowed is false or the bootloader
+// answers ERROR to 'w'. With a new_baud_rate other than 0 the bootloader is
+// first told to change its baud rate ('r'). The module is restarted with 'q'
+// when the bootloader accepts the image.
+static bool xmodem_send_file_cli(HANDLE hSerial, const char* filename, bool windowed,
+                                 DWORD new_baud_rate) {
+    if (!cli_prompt(hSerial)) {
         printf("Error: No bootloader prompt\n");
         return false;
     }
 
+    if (new_baud_rate != 0) {
+        char command[32];
+        printf("Changing the bootloader baud rate to %lu...\n", new_baud_rate);
+        snprintf(command, sizeof(command), "r %lu\r", new_baud_rate);
+        serial_write(hSerial, (const uint8_t*)command, strlen(command));
+        Sleep(500);
+        if (!set_baud_rate(hSerial, new_baud_rate)) {
+            return false;
+        }
+        if (!cli_prompt(hSerial)) {
+            printf("Error: No bootloader prompt at %lu baud\n", new_baud_rate);
+            return false;
+        }
+    }
+
     bool success;
-    int window = cli_command(hSerial, "w\r", "C", CLI_TIMEOUT_MS);
+    int window = windowed ? cli_command(hSerial, "w\r", "C", CLI_TIMEOUT_MS) : 0;
     if (window >= 2) {
         success = xmodem_send_windowed(hSerial, filename,
                                        (window > MAX_WINDOW) ? MAX_WINDOW : (unsigned long)window);
     } else {
-        printf("Bootloader has no windowed transfer, using XMODEM-1K\n");
-        cli_wait_for(hSerial, "> ", CLI_TIMEOUT_MS);
+        if (windowed) {
+            printf("Bootloader has no windowed transfer, using XMODEM-1K\n");
+            cli_wait_for(hSerial, "> ", CLI_TIMEOUT_MS);
+        }
         serial_write(hSerial, (const uint8_t*)"x\r", 2);
         success = xmodem_send_file(hSerial, filename);
     }
@@ -601,7 +647,7 @@ static HANDLE init_serial_port(const char* port_name, DWORD baud_rate) {
 }
 
 static bool ublox_firmware_update(const char* port_name, const char* firmware_file, DWORD baud_rate,
-                                  bool windowed) {
+                                  bool windowed, bool bootloader) {
     printf("u-blox Module Firmware Update Tool v%s\n", UCX_XMODEM_VERSION);
     printf("========================================\n");
     
@@ -618,7 +664,7 @@ static bool ublox_firmware_update(const char* port_name, const char* firmware_fi
     serial_flush_input(hSerial);
     
     bool module_ready = false;
-    for (int probe = 0; probe < 10; probe++) {
+    for (int probe = 0; !bootloader && probe < 10; probe++) {
         if (!serial_write(hSerial, (uint8_t*)"AT\r", 3)) {
             continue;
         }
@@ -632,58 +678,66 @@ static bool ublox_firmware_update(const char* port_name, const char* firmware_fi
             module_ready = true;
             break;
         }
+        if (probe_read >= 2 && strcmp((char*)&probe_buf[probe_read - 2], "> ") == 0) {
+            // The bootloader CLI answers AT with ERROR and its prompt
+            bootloader = true;
+            break;
+        }
         Sleep(1000);
         serial_flush_input(hSerial);
     }
     
-    if (!module_ready) {
+    if (!module_ready && !bootloader) {
         printf("Error: Module not responding to AT commands\n");
-        CloseHandle(hSerial);
-        return false;
-    }
-    
-    char at_command[32];
-    if (windowed) {
-        printf("Entering the bootloader at %lu baud...\n", baud_rate);
-        snprintf(at_command, sizeof(at_command), "AT+USYBL=%lu\r", baud_rate);
-    } else {
-        printf("Entering XMODEM mode at %lu baud...\n", baud_rate);
-        snprintf(at_command, sizeof(at_command), "AT+USYFWUS=%lu\r", baud_rate);
-    }
-    
-    if (!serial_write(hSerial, (uint8_t*)at_command, strlen(at_command))) {
-        printf("Error: Failed to send AT command\n");
         CloseHandle(hSerial);
         return false;
     }
     
     uint8_t response[100];
     DWORD bytes_read = 0;
-    Sleep(500);
-    ReadFile(hSerial, response, sizeof(response) - 1, &bytes_read, NULL);
-    response[bytes_read] = '\0';
-    
-    if (strstr((char*)response, "OK") == NULL) {
-        printf("Warning: Unexpected response: %s\n", response);
+    bool success;
+    if (bootloader) {
+        // The bootloader CLI restarts the module after 10 s without a command
+        printf("Module is in the bootloader, no AT command is sent\n");
+        printf("Starting XMODEM-1K transfer at %lu baud...\n", baud_rate);
+        success = xmodem_send_file_cli(hSerial, firmware_file, windowed,
+                                       (baud_rate != 115200) ? baud_rate : 0);
+    } else {
+        char at_command[32];
+        if (windowed) {
+            printf("Entering the bootloader at %lu baud...\n", baud_rate);
+            snprintf(at_command, sizeof(at_command), "AT+USYBL=%lu\r", baud_rate);
+        } else {
+            printf("Entering XMODEM mode at %lu baud...\n", baud_rate);
+            snprintf(at_command, sizeof(at_command), "AT+USYFWUS=%lu\r", baud_rate);
+        }
+        
+        if (!serial_write(hSerial, (uint8_t*)at_command, strlen(at_command))) {
+            printf("Error: Failed to send AT command\n");
+            CloseHandle(hSerial);
+            return false;
+        }
+        
+        Sleep(500);
+        ReadFile(hSerial, response, sizeof(response) - 1, &bytes_read, NULL);
+        response[bytes_read] = '\0';
+        
+        if (strstr((char*)response, "OK") == NULL) {
+            printf("Warning: Unexpected response: %s\n", response);
+        }
+        
+        Sleep(2000);
+        
+        // Step 2: Change baud rate in-place
+        printf("Starting XMODEM-1K transfer at %lu baud...\n", baud_rate);
+        if (!set_baud_rate(hSerial, baud_rate)) {
+            CloseHandle(hSerial);
+            return false;
+        }
+        
+        success = windowed ? xmodem_send_file_cli(hSerial, firmware_file, true, 0)
+                           : xmodem_send_file(hSerial, firmware_file);
     }
-    
-    Sleep(2000);
-    
-    // Step 2: Change baud rate in-place (no close/reopen to avoid DTR/RTS toggle resetting the module)
-    printf("Starting XMODEM-1K transfer at %lu baud...\n", baud_rate);
-    DCB dcb = {0};
-    dcb.DCBlength = sizeof(dcb);
-    GetCommState(hSerial, &dcb);
-    dcb.BaudRate = baud_rate;
-    if (!SetCommState(hSerial, &dcb)) {
-        printf("Error: Could not change baud rate to %lu\n", baud_rate);
-        CloseHandle(hSerial);
-        return false;
-    }
-    serial_flush_input(hSerial);
-    
-    bool success = windowed ? xmodem_send_file_cli(hSerial, firmware_file)
-                            : xmodem_send_file(hSerial, firmware_file);
     CloseHandle(hSerial);
     
     if (success) {
@@ -728,8 +782,9 @@ static bool ublox_firmware_update(const char* port_name, const char* firmware_fi
 }
 
 int main(int argc, char* argv[]) {
-    // Parse leading flags: --version / -v, --debug / -d, --windowed / -w
+    // Parse leading flags: --version / -v, --debug / -d, --windowed / -w, --bootloader / -b
     bool windowed = false;
+    bool bootloader = false;
     int argi = 1;
     while (argi < argc && argv[argi][0] == '-') {
         if (strcmp(argv[argi], "--version") == 0 || strcmp(argv[argi], "-v") == 0) {
@@ -741,6 +796,9 @@ int main(int argc, char* argv[]) {
         } else if (strcmp(argv[argi], "--windowed") == 0 || strcmp(argv[argi], "-w") == 0) {
             windowed = true;
             argi++;
+        } else if (strcmp(argv[argi], "--bootloader") == 0 || strcmp(argv[argi], "-b") == 0) {
+            bootloader = true;
+            argi++;
         } else {
             printf("Unknown option: %s\n", argv[argi]);
             return 1;
@@ -751,18 +809,20 @@ int main(int argc, char* argv[]) {
         const char* prog = strrchr(argv[0], '\\');
         prog = prog ? prog + 1 : argv[0];
         printf("XMODEM Sender for u-blox Module Firmware Updates (v%s)\n", UCX_XMODEM_VERSION);
-        printf("Usage: %s [--debug|-d] [--windowed|-w] <port> <firmware_file> [baud_rate]\n", prog);
+        printf("Usage: %s [--debug|-d] [--windowed|-w] [--bootloader|-b] <port> <firmware_file> [baud_rate]\n", prog);
         printf("       %s --version\n", prog);
         printf("\n");
         printf("Options:\n");
-        printf("  --debug, -d    Verbose protocol logging for troubleshooting\n");
-        printf("  --windowed, -w Windowed XMODEM-1K through the bootloader (AT+USYBL), if it supports it\n");
-        printf("  --version, -v  Print tool version and exit\n");
+        printf("  --debug, -d      Verbose protocol logging for troubleshooting\n");
+        printf("  --windowed, -w   Windowed XMODEM-1K through the bootloader (AT+USYBL), if it supports it\n");
+        printf("  --bootloader, -b Module is at the bootloader prompt (SWITCH_1 and SWITCH_2), no AT command is sent\n");
+        printf("  --version, -v    Print tool version and exit\n");
         printf("\n");
         printf("Examples:\n");
         printf("  %s COM3 firmware.bin\n", prog);
         printf("  %s COM3 firmware.bin 115200\n", prog);
         printf("  %s --windowed COM3 firmware.bin 921600\n", prog);
+        printf("  %s --bootloader COM3 firmware.bin 921600\n", prog);
         printf("  %s --debug COM22 firmware.bin\n", prog);
         return 1;
     }
@@ -775,6 +835,6 @@ int main(int argc, char* argv[]) {
         printf("[DBG] debug logging enabled\n");
     }
 
-    bool success = ublox_firmware_update(port_name, firmware_file, baud_rate, windowed);
+    bool success = ublox_firmware_update(port_name, firmware_file, baud_rate, windowed, bootloader);
     return success ? 0 : 1;
 }

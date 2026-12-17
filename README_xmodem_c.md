@@ -46,6 +46,15 @@ xmodem.exe --windowed COM3 firmware.bin 921600
 transfer, or plain XMODEM-1K if the bootloader does not support it. See
 [Windowed XMODEM](README.md#windowed-xmodem---windowed).
 
+```bash
+# Module already at the bootloader prompt (reset with SWITCH_1 and SWITCH_2 pressed)
+xmodem.exe --bootloader COM3 firmware.bin 921600
+```
+
+`--bootloader` (`-b`) sends no AT command, so it also works when u-connectXpress
+does not run on the module. See
+[Module at the bootloader prompt](README.md#module-at-the-bootloader-prompt---bootloader).
+
 ### Parameters
 
 | Parameter | Description | Default |

@@ -119,13 +119,14 @@ messages**. The only intentional difference is the program name in the usage
 banner.
 
 ```text
-Usage: xmodem.exe        [--debug|-d] [--windowed|-w] <port> <firmware_file> [baud_rate]
-       python xmodem.py  [--debug|-d] [--windowed|-w] <port> <firmware_file> [baud_rate]
+Usage: xmodem.exe        [--debug|-d] [--windowed|-w] [--bootloader|-b] <port> <firmware_file> [baud_rate]
+       python xmodem.py  [--debug|-d] [--windowed|-w] [--bootloader|-b] <port> <firmware_file> [baud_rate]
 
 Options:
-  --debug,    -d  Verbose protocol logging for troubleshooting
-  --windowed, -w  Windowed XMODEM-1K through the bootloader, see below
-  --version, -v   Print tool version and exit
+  --debug,      -d  Verbose protocol logging for troubleshooting
+  --windowed,   -w  Windowed XMODEM-1K through the bootloader, see below
+  --bootloader, -b  Module is at the bootloader prompt, no AT command is sent, see below
+  --version,    -v  Print tool version and exit
 ```
 
 ### Arguments
@@ -258,6 +259,36 @@ gives up with `CAN CAN CAN` after 10 NAKs or timeouts in a row.
 wrap after 255, the fallback, NAKs until it gives up, a cancel and a rejected
 image. The windowed mode of both tools has not been run on hardware yet.
 
+### Module at the bootloader prompt (`--bootloader`)
+
+The default and `--windowed` modes start with AT commands, so they need
+u-connectXpress to run on the module. A module that has no working
+u-connectXpress software, or that runs other software, is updated from the
+bootloader command line instead: reset the module with `SWITCH_1` and
+`SWITCH_2` pressed and start the tool within 10 seconds, as the bootloader
+restarts the module after 10 seconds without a command.
+
+```bash
+python xmodem.py --bootloader COM22 NORA-W36X-SW-3.4.0-120.bin
+python xmodem.py --bootloader COM22 NORA-W36X-SW-3.4.0-120.bin 921600
+```
+
+With `--bootloader` the tools:
+
+1. Open the port at 115200 baud, send no AT command, send CR and wait for the
+   `> ` prompt.
+2. Send `r <baud>` if another baud rate is given, change the baud rate of the
+   PC and wait for the prompt again.
+3. Send `x` and transfer the image with XMODEM-1K, or `w` with `--windowed`.
+4. Wait for `OK` and the prompt after the transfer, and restart the module with
+   `q`. `ERROR` means that the bootloader rejected the image.
+
+The prompt is also detected without the option: when the `AT` probe is answered
+with the bootloader prompt instead of `OK`, the tools continue from step 2.
+
+`test_xmodem.py` covers this mode against the simulated bootloader. It has not
+been run on hardware yet; that includes the baud rate change with `r`.
+
 ---
 
 ## Versioning policy
@@ -293,6 +324,13 @@ git clone --branch 3.6.0 https://github.com/u-blox/ucx-xmodem.git
 - Wrong baud — tool always opens the AT phase at **115200**. If you have
   changed the persistent UART baud with `AT+UMRS`, set it back to 115200
   first.
+- The module does not run u-connectXpress. Reset it with `SWITCH_1` and
+  `SWITCH_2` pressed and use `--bootloader`.
+
+### "No bootloader prompt"
+- The bootloader restarts the module after 10 seconds without a command.
+  Start the tool directly after the reset with `SWITCH_1` and `SWITCH_2`
+  pressed.
 - USB-to-UART driver issue — try unplugging/replugging the EVK.
 
 ### "Receiver ready (CRC mode)" never appears / `Probe 1: \x15\x15\x15`
