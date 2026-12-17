@@ -7,7 +7,13 @@ Simple and tested XMODEM-1K sender for u-blox module firmware updates.
 Includes robust error handling and buffer management.
 
 Usage: python xmodem.py COM3 firmware.bin [115200]
+       python xmodem.py --windowed COM3 firmware.bin [921600]
        python xmodem.py --version
+
+--windowed uses the windowed XMODEM-1K transfer of the bootloader command line
+('w' command, entered with AT+USYBL), which does not wait for the ACK of each
+frame, and plain XMODEM-1K ('x') if the bootloader does not support it. See
+https://github.com/u-blox/u-connectClient/blob/master/docs/WINDOWED_XMODEM.md
 """
 
 import os
@@ -38,7 +44,17 @@ class XModemSender:
         self.serial = serial.Serial(port, baudrate, timeout=15)
         self.debug = debug
 
-    def send_file(self, filename):
+    # Windowed XMODEM through the bootloader command line interface (CLI)
+    BLOCK_SIZE = 1024
+    MAX_WINDOW = 127  # The receiver tells frames up to 127 behind from new ones
+    WINDOW_TIMEOUT = 3  # Seconds without a reply before frames are resent
+    FIRST_TIMEOUT = 30  # First frame and EOT: flash erase, image check
+    MAX_ERRORS = 10
+    EOT_TRIES = 3
+    CLI_TIMEOUT = 3
+    CLI_FINISH_TIMEOUT = 30
+
+    def send_file(self, filename, close=True):
         """Send file using XMODEM-1K protocol"""
         if not os.path.exists(filename):
             print(f"Error: File '{filename}' not found")
@@ -86,7 +102,197 @@ class XModemSender:
         print()  # newline after progress bar
 
         # Send End of Transmission
-        return self._send_eot()
+        return self._send_eot(close)
+
+    def send_file_cli(self, filename):
+        """Send file through the bootloader CLI, entered with AT+USYBL.
+
+        Uses windowed XMODEM-1K ('w') with the window that the bootloader
+        reports, or XMODEM-1K ('x') if the bootloader answers ERROR to 'w'.
+        The module is restarted with 'q' when the bootloader accepts the image.
+        """
+        if not os.path.exists(filename):
+            print(f"Error: File '{filename}' not found")
+            return False
+
+        # The first CR may hit a stray byte and give ERROR before the prompt
+        if (self._cli_command(b"\r", "> ", self.CLI_TIMEOUT) < 0
+                and self._cli_command(b"\r", "> ", self.CLI_TIMEOUT) < 0):
+            print("Error: No bootloader prompt")
+            return False
+
+        window = self._cli_command(b"w\r", "C", self.CLI_TIMEOUT)
+        if window >= 2:
+            ok = self._send_windowed(filename, min(window, self.MAX_WINDOW))
+        else:
+            print("Bootloader has no windowed transfer, using XMODEM-1K")
+            self._cli_wait_for("> ", self.CLI_TIMEOUT)
+            self.serial.write(b"x\r")
+            self.serial.flush()
+            ok = self.send_file(filename, close=False)
+        if not ok:
+            return False
+
+        # The bootloader checks the image, answers OK or ERROR and gives the prompt
+        if self._cli_wait_for("> ", self.CLI_FINISH_TIMEOUT) < 0:
+            print("Error: The bootloader rejected the image")
+            return False
+        self.serial.write(b"q\r")
+        self.serial.flush()
+        return True
+
+    def _read_byte(self, deadline):
+        """Read one byte before the deadline (time.monotonic()), or None."""
+        while time.monotonic() < deadline:
+            self.serial.timeout = 0.05
+            char = self.serial.read(1)
+            if char:
+                return char[0]
+        return None
+
+    def _cli_wait_for(self, end, timeout):
+        """Read the bootloader CLI until it sends `end`.
+
+        Returns the window of a "W<n>" line before it, 0 without one and -1 on
+        ERROR or a timeout.
+        """
+        line = ""
+        window = 0
+        deadline = time.monotonic() + timeout
+        while True:
+            byte = self._read_byte(deadline)
+            if byte is None:
+                return -1
+            char = chr(byte)
+            if char == "\n":
+                if line.startswith("W") and line[1:].strip().isdigit():
+                    window = int(line[1:])
+                line = ""
+                continue
+            line += char
+            if line.endswith(end):
+                return window
+            if "ERROR" in line:
+                return -1
+
+    def _cli_command(self, command, end, timeout):
+        self.serial.write(command)
+        self.serial.flush()
+        return self._cli_wait_for(end, timeout)
+
+    def _read_reply(self, timeout):
+        """Read a reply of the windowed transfer.
+
+        Returns (ACK or NAK, frame number), (CAN, None) or (None, None) on a
+        timeout. Other bytes, like the 'C' sent before the first frame, are
+        skipped. After a broken ACK or NAK a CAN may be its frame number, so it
+        is skipped.
+        """
+        reply = []
+        suspect = 0
+        deadline = time.monotonic() + timeout
+        while True:
+            byte = self._read_byte(deadline)
+            if byte is None:
+                return None, None
+            reply.append(byte)
+            if reply[0] == self.CAN and suspect == 0:
+                return self.CAN, None
+            if reply[0] not in (self.ACK, self.NAK):
+                reply = []
+                suspect = max(suspect - 1, 0)
+            elif len(reply) == 3:
+                if reply[1] ^ reply[2] == 0xFF:
+                    return reply[0], reply[1]
+                reply = reply[1:]
+                suspect = 2
+
+    def _write_frame(self, file, index):
+        """Send frame number index + 1. Frames are rebuilt from the file when resent."""
+        file.seek(index * self.BLOCK_SIZE)
+        data = file.read(self.BLOCK_SIZE)
+        data += b'\x1A' * (self.BLOCK_SIZE - len(data))  # Pad with SUB
+        number = (index + 1) & 0xFF
+        frame = bytes([self.STX, number, number ^ 0xFF]) + data
+        frame += struct.pack('>H', self._calculate_crc16(data))
+        self.serial.write(frame)
+
+    def _send_windowed(self, filename, window):
+        """Send the file with up to `window` frames unacknowledged."""
+        file_size = os.path.getsize(filename)
+        count = (file_size + self.BLOCK_SIZE - 1) // self.BLOCK_SIZE
+        if count == 0:
+            print("Error: The file is empty")
+            return False
+
+        print(f"Sending file: {filename}")
+        print(f"File size: {file_size} bytes")
+        print(f"Total blocks: {count}")
+        print(f"Protocol: Windowed XMODEM-1K with CRC-16, window {window}")
+
+        # Frame indexes: base is the oldest unacknowledged one, sent the next to send
+        base = 0
+        sent = 0
+        errors = 0
+        with open(filename, 'rb') as f:
+            while base < count:
+                # The first frame is sent alone: it selects the slot, which may be erased first
+                limit = 1 if base == 0 else window
+                while sent < count and sent - base < limit:
+                    self._write_frame(f, sent)
+                    sent += 1
+                self.serial.flush()
+
+                reply, number = self._read_reply(self.FIRST_TIMEOUT if base == 0 else self.WINDOW_TIMEOUT)
+                if self.debug:
+                    print(f"\n[DBG] reply {reply} frame {number}, base {base + 1}, next {sent + 1}")
+                if reply == self.CAN:
+                    print("\nTransfer cancelled by receiver")
+                    return False
+                if reply is not None:
+                    # Frame n is the one at index n - 1, counted from base modulo 256
+                    ahead = (number - (base + 1)) & 0xFF
+                    if reply == self.ACK:
+                        if ahead < sent - base:
+                            base += ahead + 1
+                            errors = 0
+                            print(f"\rProgress: {base * 100 // count:3d}% ({base}/{count} blocks)",
+                                  end='', flush=True)
+                        continue  # Other ACKs are replies to resent frames
+                    if ahead > sent - base:
+                        continue
+                    if ahead > 0:
+                        # A NAK also tells that the frames before it are received
+                        base += ahead
+                        errors = 0
+                errors += 1
+                if errors >= self.MAX_ERRORS:
+                    self.serial.write(bytes([self.CAN] * 3))
+                    self.serial.flush()
+                    print(f"\nToo many errors at block {base + 1}")
+                    return False
+                if self.debug:
+                    print(f"\n[XMODEM] Resending from block {base + 1}")
+                sent = base
+
+        print()  # newline after progress bar
+
+        # EOT is acknowledged with the number after the last frame
+        for _attempt in range(self.EOT_TRIES):
+            self.serial.write(bytes([self.EOT]))
+            self.serial.flush()
+            while True:
+                reply, number = self._read_reply(self.FIRST_TIMEOUT)
+                if reply is None:
+                    break
+                if reply == self.CAN:
+                    print("Transfer cancelled by receiver")
+                    return False
+                if reply == self.ACK and number == (count + 1) & 0xFF:
+                    print("[XMODEM] Transfer completed successfully")
+                    return True
+        print("[XMODEM] Failed to get EOT acknowledgment")
+        return False
 
     def _wait_for_start(self):
         """Wait for receiver ready signal"""
@@ -179,7 +385,7 @@ class XModemSender:
         finally:
             self.serial.timeout = original_timeout
 
-    def _send_eot(self):
+    def _send_eot(self, close=True):
         """Send End of Transmission"""
         print("[XMODEM] Sending EOT")
         for _attempt in range(10):
@@ -189,7 +395,8 @@ class XModemSender:
             response = self.serial.read(1)
             if response == bytes([self.ACK]):
                 print("[XMODEM] Transfer completed successfully")
-                self.serial.close()
+                if close:
+                    self.serial.close()
                 return True
             else:
                 if self.debug and response:
@@ -215,8 +422,12 @@ class XModemSender:
         return crc
 
 
-def ublox_firmware_update(port, firmware_file, baudrate=115200, debug=False):
-    """Update u-blox module firmware using XMODEM-1K"""
+def ublox_firmware_update(port, firmware_file, baudrate=115200, debug=False, windowed=False):
+    """Update u-blox module firmware using XMODEM-1K.
+
+    With windowed=True the bootloader CLI is entered with AT+USYBL and the
+    windowed transfer is used if the bootloader supports it.
+    """
     print(f"u-blox Module Firmware Update Tool v{__version__}")
     print("=" * 40)
     if debug:
@@ -252,8 +463,14 @@ def ublox_firmware_update(port, firmware_file, baudrate=115200, debug=False):
             at_serial.close()
             return False
 
-        print(f"Entering XMODEM mode at {baudrate} baud...")
-        at_serial.write(f"AT+USYFWUS={baudrate}\r".encode())
+        if windowed:
+            print(f"Entering the bootloader at {baudrate} baud...")
+            # The bootloader CLI restarts the module after 10 s without a command
+            at_serial.timeout = 1
+            at_serial.write(f"AT+USYBL={baudrate}\r".encode())
+        else:
+            print(f"Entering XMODEM mode at {baudrate} baud...")
+            at_serial.write(f"AT+USYFWUS={baudrate}\r".encode())
 
         response = at_serial.read(100)
         if b"OK" not in response:
@@ -270,7 +487,12 @@ def ublox_firmware_update(port, firmware_file, baudrate=115200, debug=False):
         xmodem.serial = at_serial
         xmodem.debug = debug
 
-        if xmodem.send_file(firmware_file):
+        if windowed:
+            success = xmodem.send_file_cli(firmware_file)
+            at_serial.close()
+        else:
+            success = xmodem.send_file(firmware_file)
+        if success:
             print("\nFirmware update completed successfully!")
             # Step 3: Check new firmware version
             print("Checking firmware version...")
@@ -315,22 +537,28 @@ def main():
         return 0
 
     debug = False
-    while args and args[0] in ("--debug", "-d"):
-        debug = True
+    windowed = False
+    while args and args[0] in ("--debug", "-d", "--windowed", "-w"):
+        if args[0] in ("--debug", "-d"):
+            debug = True
+        else:
+            windowed = True
         args.pop(0)
 
     if len(args) < 2:
         print(f"XMODEM Sender for u-blox Module Firmware Updates (v{__version__})")
-        print("Usage: python xmodem.py [--debug|-d] <port> <firmware_file> [baud_rate]")
+        print("Usage: python xmodem.py [--debug|-d] [--windowed|-w] <port> <firmware_file> [baud_rate]")
         print("       python xmodem.py --version")
         print("")
         print("Options:")
         print("  --debug, -d    Verbose protocol logging for troubleshooting")
+        print("  --windowed, -w Windowed XMODEM-1K through the bootloader (AT+USYBL), if it supports it")
         print("  --version, -v  Print tool version and exit")
         print("")
         print("Examples:")
         print("  python xmodem.py COM3 firmware.bin")
         print("  python xmodem.py COM3 firmware.bin 115200")
+        print("  python xmodem.py --windowed COM3 firmware.bin 921600")
         print("  python xmodem.py --debug COM22 firmware.bin")
         return 1
 
@@ -347,7 +575,7 @@ def main():
     firmware_file = args[1]
     baudrate = int(args[2]) if len(args) > 2 else 115200
 
-    success = ublox_firmware_update(port, firmware_file, baudrate, debug=debug)
+    success = ublox_firmware_update(port, firmware_file, baudrate, debug=debug, windowed=windowed)
     return 0 if success else 1
 
 

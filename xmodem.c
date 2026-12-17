@@ -10,6 +10,13 @@
  *   Visual Studio: cl /Fe:xmodem.exe xmodem.c kernel32.lib
  *
  * Usage: xmodem.exe COM3 firmware.bin [115200]
+ *        xmodem.exe --windowed COM3 firmware.bin [921600]
+ *
+ * --windowed uses the windowed XMODEM-1K transfer of the bootloader command
+ * line ('w' command, entered with AT+USYBL), which does not wait for the ACK
+ * of each frame, and plain XMODEM-1K ('x') if the bootloader does not support
+ * it. See
+ * https://github.com/u-blox/u-connectClient/blob/master/docs/WINDOWED_XMODEM.md
  */
 
 /* Tool version. Kept in sync with the u-connectXpress user guide and the
@@ -37,6 +44,13 @@
 #define BLOCK_SIZE 1024
 #define MAX_RETRIES 10
 #define TIMEOUT_MS 3000
+
+// Windowed XMODEM through the bootloader command line interface (CLI)
+#define MAX_WINDOW 127              // The receiver tells frames up to 127 behind from new ones
+#define FIRST_TIMEOUT_MS 30000      // First frame and EOT: flash erase, image check
+#define EOT_TRIES 3
+#define CLI_TIMEOUT_MS 3000
+#define CLI_FINISH_TIMEOUT_MS 30000
 
 // Verbose debug logging (enabled with --debug / -d). Off by default to keep
 // normal output clean; on, prints per-block byte-level activity for
@@ -308,6 +322,243 @@ static bool xmodem_send_file(HANDLE hSerial, const char* filename) {
     return send_eot(hSerial);
 }
 
+// Read the bootloader CLI until it sends `end`.
+// Returns the window of a "W<n>" line before it, 0 without one, -1 on ERROR or a timeout.
+static int cli_wait_for(HANDLE hSerial, const char* end, DWORD timeout_ms) {
+    char line[16];
+    size_t length = 0;
+    size_t end_length = strlen(end);
+    int window = 0;
+    DWORD start_time = GetTickCount();
+
+    line[0] = '\0';
+    while ((GetTickCount() - start_time) < timeout_ms) {
+        uint8_t byte;
+        if (!serial_read_byte(hSerial, &byte, 100)) {
+            continue;
+        }
+        if (byte == '\n') {
+            if (line[0] == 'W') {
+                window = atoi(&line[1]);
+            }
+            length = 0;
+            line[0] = '\0';
+            continue;
+        }
+        if (length == sizeof(line) - 1) {
+            // Keep the end of a long line
+            memmove(line, &line[1], --length);
+        }
+        line[length++] = (char)byte;
+        line[length] = '\0';
+        if (length >= end_length && strcmp(&line[length - end_length], end) == 0) {
+            return window;
+        }
+        if (strstr(line, "ERROR") != NULL) {
+            return -1;
+        }
+    }
+    return -1;
+}
+
+static int cli_command(HANDLE hSerial, const char* command, const char* end, DWORD timeout_ms) {
+    serial_write(hSerial, (const uint8_t*)command, strlen(command));
+    return cli_wait_for(hSerial, end, timeout_ms);
+}
+
+// Read a reply of the windowed transfer: ACK or NAK with the frame number, CAN,
+// or 0 on a timeout. Other bytes, like the 'C' sent before the first frame, are
+// skipped. After a broken ACK or NAK a CAN may be its frame number, so it is skipped.
+static int window_read_reply(HANDLE hSerial, uint8_t* number, DWORD timeout_ms) {
+    uint8_t reply[3];
+    size_t length = 0;
+    int suspect = 0;
+    DWORD start_time = GetTickCount();
+
+    while ((GetTickCount() - start_time) < timeout_ms) {
+        if (!serial_read_byte(hSerial, &reply[length], 50)) {
+            continue;
+        }
+        length++;
+        if (reply[0] == CAN && suspect == 0) {
+            return CAN;
+        }
+        if (reply[0] != ACK && reply[0] != NAK) {
+            length = 0;
+            suspect = (suspect > 0) ? suspect - 1 : 0;
+        } else if (length == 3) {
+            if ((reply[1] ^ reply[2]) == 0xFF) {
+                *number = reply[1];
+                return reply[0];
+            }
+            reply[0] = reply[1];
+            reply[1] = reply[2];
+            length = 2;
+            suspect = 2;
+        }
+    }
+    return 0;
+}
+
+// Send frame number index + 1. Frames are rebuilt from the file when resent.
+static bool window_send_frame(HANDLE hSerial, FILE* file, unsigned long index) {
+    uint8_t frame[3 + BLOCK_SIZE + 2];
+    uint8_t number = (uint8_t)(index + 1);
+
+    memset(&frame[3], SUB, BLOCK_SIZE);
+    if (fseek(file, (long)(index * BLOCK_SIZE), SEEK_SET) != 0 ||
+        fread(&frame[3], 1, BLOCK_SIZE, file) == 0) {
+        printf("\nError: Could not read block %lu of the file\n", index + 1);
+        return false;
+    }
+    uint16_t crc = calculate_crc16(&frame[3], BLOCK_SIZE);
+    frame[0] = STX;
+    frame[1] = number;
+    frame[2] = (uint8_t)~number;
+    frame[3 + BLOCK_SIZE] = (crc >> 8) & 0xFF;
+    frame[4 + BLOCK_SIZE] = crc & 0xFF;
+
+    // No FlushFileBuffers(): the next frames follow without waiting for this one
+    DWORD bytesWritten;
+    return WriteFile(hSerial, frame, sizeof(frame), &bytesWritten, NULL) &&
+           bytesWritten == sizeof(frame);
+}
+
+// Send the file with up to `window` frames unacknowledged.
+static bool xmodem_send_windowed(HANDLE hSerial, const char* filename, unsigned long window) {
+    FILE* file = fopen(filename, "rb");
+    if (!file) {
+        printf("Error: Could not open file '%s'\n", filename);
+        return false;
+    }
+    fseek(file, 0, SEEK_END);
+    long file_size = ftell(file);
+    unsigned long count = (unsigned long)((file_size + BLOCK_SIZE - 1) / BLOCK_SIZE);
+    if (count == 0) {
+        printf("Error: The file is empty\n");
+        fclose(file);
+        return false;
+    }
+
+    printf("Sending file: %s\n", filename);
+    printf("File size: %ld bytes\n", file_size);
+    printf("Total blocks: %lu\n", count);
+    printf("Protocol: Windowed XMODEM-1K with CRC-16, window %lu\n", window);
+
+    // Frame indexes: base is the oldest unacknowledged one, sent the next to send
+    unsigned long base = 0;
+    unsigned long sent = 0;
+    int errors = 0;
+    uint8_t number = 0;
+
+    while (base < count) {
+        // The first frame is sent alone: it selects the slot, which may be erased first
+        unsigned long limit = (base == 0) ? 1 : window;
+        while (sent < count && sent - base < limit) {
+            if (!window_send_frame(hSerial, file, sent)) {
+                fclose(file);
+                return false;
+            }
+            sent++;
+        }
+
+        int reply = window_read_reply(hSerial, &number, (base == 0) ? FIRST_TIMEOUT_MS : TIMEOUT_MS);
+        DBG("reply 0x%02X frame %u, base %lu, next %lu\n", reply, number, base + 1, sent + 1);
+        if (reply == CAN) {
+            printf("\n[XMODEM] Cancelled by receiver\n");
+            fclose(file);
+            return false;
+        }
+        // Frame n is the one at index n - 1, counted from base modulo 256
+        unsigned long ahead = (uint8_t)(number - (uint8_t)(base + 1));
+        if (reply == ACK) {
+            if (ahead < sent - base) {
+                base += ahead + 1;
+                errors = 0;
+                printf("\rProgress: %3lu%% (%lu/%lu blocks)", base * 100 / count, base, count);
+                fflush(stdout);
+            }
+            continue;  // Other ACKs are replies to resent frames
+        }
+        if (reply == NAK) {
+            if (ahead > sent - base) {
+                continue;
+            }
+            if (ahead > 0) {
+                // A NAK also tells that the frames before it are received
+                base += ahead;
+                errors = 0;
+            }
+        }
+        if (++errors >= MAX_RETRIES) {
+            static const uint8_t cancel[] = {CAN, CAN, CAN};
+            serial_write(hSerial, cancel, sizeof(cancel));
+            printf("\n[XMODEM] Too many errors at block %lu\n", base + 1);
+            fclose(file);
+            return false;
+        }
+        DBG("resending from block %lu\n", base + 1);
+        sent = base;
+    }
+    fclose(file);
+    printf("\n");
+
+    // EOT is acknowledged with the number after the last frame
+    for (int attempt = 0; attempt < EOT_TRIES; attempt++) {
+        uint8_t eot = EOT;
+        serial_write(hSerial, &eot, 1);
+        int reply;
+        while ((reply = window_read_reply(hSerial, &number, FIRST_TIMEOUT_MS)) != 0) {
+            if (reply == CAN) {
+                printf("[XMODEM] Cancelled by receiver\n");
+                return false;
+            }
+            if (reply == ACK && number == (uint8_t)(count + 1)) {
+                printf("[XMODEM] Transfer completed successfully\n");
+                return true;
+            }
+        }
+    }
+    printf("[XMODEM] Failed to get EOT acknowledgment\n");
+    return false;
+}
+
+// Send the file through the bootloader CLI, entered with AT+USYBL: windowed
+// XMODEM-1K ('w') with the window that the bootloader reports, or XMODEM-1K
+// ('x') if the bootloader answers ERROR to 'w'. The module is restarted with
+// 'q' when the bootloader accepts the image.
+static bool xmodem_send_file_cli(HANDLE hSerial, const char* filename) {
+    // The first CR may hit a stray byte and give ERROR before the prompt
+    if (cli_command(hSerial, "\r", "> ", CLI_TIMEOUT_MS) < 0 &&
+        cli_command(hSerial, "\r", "> ", CLI_TIMEOUT_MS) < 0) {
+        printf("Error: No bootloader prompt\n");
+        return false;
+    }
+
+    bool success;
+    int window = cli_command(hSerial, "w\r", "C", CLI_TIMEOUT_MS);
+    if (window >= 2) {
+        success = xmodem_send_windowed(hSerial, filename,
+                                       (window > MAX_WINDOW) ? MAX_WINDOW : (unsigned long)window);
+    } else {
+        printf("Bootloader has no windowed transfer, using XMODEM-1K\n");
+        cli_wait_for(hSerial, "> ", CLI_TIMEOUT_MS);
+        serial_write(hSerial, (const uint8_t*)"x\r", 2);
+        success = xmodem_send_file(hSerial, filename);
+    }
+    if (!success) {
+        return false;
+    }
+
+    // The bootloader checks the image, answers OK or ERROR and gives the prompt
+    if (cli_wait_for(hSerial, "> ", CLI_FINISH_TIMEOUT_MS) < 0) {
+        printf("Error: The bootloader rejected the image\n");
+        return false;
+    }
+    serial_write(hSerial, (const uint8_t*)"q\r", 2);
+    return true;
+}
+
 static HANDLE init_serial_port(const char* port_name, DWORD baud_rate) {
     const char* formatted_port = format_port_name(port_name);
     printf("Opening serial port: %s\n", formatted_port);
@@ -349,7 +600,8 @@ static HANDLE init_serial_port(const char* port_name, DWORD baud_rate) {
     return hSerial;
 }
 
-static bool ublox_firmware_update(const char* port_name, const char* firmware_file, DWORD baud_rate) {
+static bool ublox_firmware_update(const char* port_name, const char* firmware_file, DWORD baud_rate,
+                                  bool windowed) {
     printf("u-blox Module Firmware Update Tool v%s\n", UCX_XMODEM_VERSION);
     printf("========================================\n");
     
@@ -390,9 +642,14 @@ static bool ublox_firmware_update(const char* port_name, const char* firmware_fi
         return false;
     }
     
-    printf("Entering XMODEM mode at %lu baud...\n", baud_rate);
     char at_command[32];
-    snprintf(at_command, sizeof(at_command), "AT+USYFWUS=%lu\r", baud_rate);
+    if (windowed) {
+        printf("Entering the bootloader at %lu baud...\n", baud_rate);
+        snprintf(at_command, sizeof(at_command), "AT+USYBL=%lu\r", baud_rate);
+    } else {
+        printf("Entering XMODEM mode at %lu baud...\n", baud_rate);
+        snprintf(at_command, sizeof(at_command), "AT+USYFWUS=%lu\r", baud_rate);
+    }
     
     if (!serial_write(hSerial, (uint8_t*)at_command, strlen(at_command))) {
         printf("Error: Failed to send AT command\n");
@@ -425,7 +682,8 @@ static bool ublox_firmware_update(const char* port_name, const char* firmware_fi
     }
     serial_flush_input(hSerial);
     
-    bool success = xmodem_send_file(hSerial, firmware_file);
+    bool success = windowed ? xmodem_send_file_cli(hSerial, firmware_file)
+                            : xmodem_send_file(hSerial, firmware_file);
     CloseHandle(hSerial);
     
     if (success) {
@@ -470,7 +728,8 @@ static bool ublox_firmware_update(const char* port_name, const char* firmware_fi
 }
 
 int main(int argc, char* argv[]) {
-    // Parse leading flags: --version / -v, --debug / -d
+    // Parse leading flags: --version / -v, --debug / -d, --windowed / -w
+    bool windowed = false;
     int argi = 1;
     while (argi < argc && argv[argi][0] == '-') {
         if (strcmp(argv[argi], "--version") == 0 || strcmp(argv[argi], "-v") == 0) {
@@ -478,6 +737,9 @@ int main(int argc, char* argv[]) {
             return 0;
         } else if (strcmp(argv[argi], "--debug") == 0 || strcmp(argv[argi], "-d") == 0) {
             g_debug = true;
+            argi++;
+        } else if (strcmp(argv[argi], "--windowed") == 0 || strcmp(argv[argi], "-w") == 0) {
+            windowed = true;
             argi++;
         } else {
             printf("Unknown option: %s\n", argv[argi]);
@@ -489,16 +751,18 @@ int main(int argc, char* argv[]) {
         const char* prog = strrchr(argv[0], '\\');
         prog = prog ? prog + 1 : argv[0];
         printf("XMODEM Sender for u-blox Module Firmware Updates (v%s)\n", UCX_XMODEM_VERSION);
-        printf("Usage: %s [--debug|-d] <port> <firmware_file> [baud_rate]\n", prog);
+        printf("Usage: %s [--debug|-d] [--windowed|-w] <port> <firmware_file> [baud_rate]\n", prog);
         printf("       %s --version\n", prog);
         printf("\n");
         printf("Options:\n");
         printf("  --debug, -d    Verbose protocol logging for troubleshooting\n");
+        printf("  --windowed, -w Windowed XMODEM-1K through the bootloader (AT+USYBL), if it supports it\n");
         printf("  --version, -v  Print tool version and exit\n");
         printf("\n");
         printf("Examples:\n");
         printf("  %s COM3 firmware.bin\n", prog);
         printf("  %s COM3 firmware.bin 115200\n", prog);
+        printf("  %s --windowed COM3 firmware.bin 921600\n", prog);
         printf("  %s --debug COM22 firmware.bin\n", prog);
         return 1;
     }
@@ -511,6 +775,6 @@ int main(int argc, char* argv[]) {
         printf("[DBG] debug logging enabled\n");
     }
 
-    bool success = ublox_firmware_update(port_name, firmware_file, baud_rate);
+    bool success = ublox_firmware_update(port_name, firmware_file, baud_rate, windowed);
     return success ? 0 : 1;
 }

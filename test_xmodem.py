@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+"""Tests of xmodem.py against a simulated bootloader command line interface.
+
+Run with: python -m unittest test_xmodem
+
+The simulated bootloader follows the receiver rules of
+https://github.com/u-blox/u-connectClient/blob/master/docs/WINDOWED_XMODEM.md
+"""
+
+import os
+import struct
+import tempfile
+import unittest
+from unittest import mock
+
+import xmodem
+
+STX, EOT, ACK, NAK, CAN = 0x02, 0x04, 0x06, 0x15, 0x18
+DATA_SIZE = 1024
+FRAME_SIZE = DATA_SIZE + 5
+
+
+class FakeClock:
+    """time.monotonic() and time.sleep() that only advance when the sender waits."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+class FakeBootloader:
+    """A serial port with the bootloader CLI and its XMODEM receivers behind it."""
+
+    def __init__(self, clock, window=3):
+        self.clock = clock
+        self.window = window  # 0: no 'w' command
+        self.timeout = None
+        self.rx = bytearray()  # Bytes for the host
+        self.tx = bytearray()  # Bytes from the host that are not handled yet
+        self.mode = "cli"
+        self.expected = 1  # Next frame number, not wrapped
+        self.nak_sent = False
+        self.received = bytearray()
+        self.frames_written = 0
+        self.corrupt_frame = 0  # Answered once as if its CRC was bad
+        self.lose_ack_of_frame = 0  # Its ACK is lost once
+        self.always_nak = False
+        self.cancel_at_frame = 0
+        self.reject_image = False
+        self.quit = False
+
+    # pyserial interface used by XModemSender
+    def read(self, size=1):
+        if not self.rx:
+            self.clock.sleep(self.timeout or 1)
+            return b""
+        data = bytes(self.rx[:size])
+        del self.rx[:size]
+        return data
+
+    def write(self, data):
+        self.tx += data
+        self._run()
+        return len(data)
+
+    def flush(self):
+        pass
+
+    def reset_input_buffer(self):
+        # The host may drop the 'C' of the plain transfer; it is sent every 0.5 s
+        if self.mode == "plain" and self.expected == 1:
+            self.rx[:] = b"C"
+        else:
+            self.rx.clear()
+
+    def reset_output_buffer(self):
+        pass
+
+    def close(self):
+        pass
+
+    # The bootloader
+    def _numbered(self, code, frame):
+        self.rx += bytes([code, frame & 0xFF, (frame & 0xFF) ^ 0xFF])
+
+    def _run(self):
+        while self.tx:
+            if self.mode == "cli":
+                if b"\r" not in self.tx:
+                    return
+                line, _, rest = bytes(self.tx).partition(b"\r")
+                self.tx[:] = rest
+                self._command(line)
+            elif self.tx[0] == EOT:
+                del self.tx[:1]
+                self._end_of_transfer()
+            elif self.tx[0] == CAN:
+                self.tx.clear()
+                self.mode = "cli"
+            elif len(self.tx) < FRAME_SIZE:
+                return
+            else:
+                frame = bytes(self.tx[:FRAME_SIZE])
+                del self.tx[:FRAME_SIZE]
+                self._frame(frame)
+
+    def _command(self, line):
+        self.rx += line + b"\r\n"
+        if line == b"":
+            self.rx += b"> "
+        elif line == b"w" and self.window:
+            self.rx += f"W{self.window}\r\nC".encode()
+            self.mode = "windowed"
+        elif line == b"x":
+            self.rx += b"C"
+            self.mode = "plain"
+        elif line == b"q":
+            self.quit = True
+        else:
+            self.rx += b"ERROR\r\n> "
+
+    def _frame(self, frame):
+        assert frame[0] == STX and frame[1] ^ frame[2] == 0xFF
+        number = frame[1]
+        data = frame[3:3 + DATA_SIZE]
+        assert struct.unpack(">H", frame[-2:])[0] == xmodem.XModemSender._calculate_crc16(None, data)
+        self.frames_written += 1
+
+        if self.cancel_at_frame and self.frames_written == self.cancel_at_frame:
+            self.rx += bytes([CAN])
+            self.mode = "cli"
+            return
+        bad = self.always_nak
+        if number == self.corrupt_frame & 0xFF and self.expected == self.corrupt_frame:
+            self.corrupt_frame = 0
+            bad = True
+
+        if self.mode == "plain":
+            if bad:
+                self.rx += bytes([NAK])
+            else:
+                if number == self.expected & 0xFF:
+                    self.received += data
+                    self.expected += 1
+                self.rx += bytes([ACK])
+            return
+
+        if not bad and number == self.expected & 0xFF:
+            self.received += data
+            self.nak_sent = False
+            if self.expected == self.lose_ack_of_frame:
+                self.lose_ack_of_frame = 0
+            else:
+                self._numbered(ACK, self.expected)
+            self.expected += 1
+        elif not bad and (self.expected - 1 - number) & 0xFF < 127:
+            # Resent because its ACK was lost
+            self._numbered(ACK, self.expected - 1)
+        elif not self.nak_sent or (bad and number == self.expected & 0xFF):
+            # Only one NAK: the frames already on their way are dropped silently
+            self._numbered(NAK, self.expected)
+            self.nak_sent = True
+
+    def _end_of_transfer(self):
+        if self.mode == "plain":
+            self.rx += bytes([ACK])
+        else:
+            self._numbered(ACK, self.expected)
+        self.rx += b"ERROR\r\n> " if self.reject_image else b"OK\r\n> "
+        self.mode = "cli"
+
+
+class WindowedXmodemTest(unittest.TestCase):
+    FRAME_COUNT = 10
+
+    def setUp(self):
+        self.clock = FakeClock()
+        patcher = mock.patch.multiple(xmodem.time, monotonic=self.clock.monotonic, sleep=self.clock.sleep)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.bootloader = FakeBootloader(self.clock)
+
+    def send(self, frame_count=None):
+        frame_count = frame_count or self.FRAME_COUNT
+        self.image = bytes((i * 7 + i // 251) & 0xFF for i in range(frame_count * DATA_SIZE - 100))
+        handle, path = tempfile.mkstemp(suffix=".bin")
+        self.addCleanup(os.remove, path)
+        with os.fdopen(handle, "wb") as f:
+            f.write(self.image)
+        sender = xmodem.XModemSender.__new__(xmodem.XModemSender)
+        sender.serial = self.bootloader
+        sender.debug = False
+        with mock.patch("builtins.print"):
+            return sender.send_file_cli(path)
+
+    def assert_image_received(self, frame_count=None):
+        frame_count = frame_count or self.FRAME_COUNT
+        received = bytes(self.bootloader.received)
+        self.assertEqual(frame_count * DATA_SIZE, len(received))
+        self.assertEqual(self.image, received[:len(self.image)])
+        self.assertEqual(b"\x1A" * 100, received[len(self.image):])
+        self.assertTrue(self.bootloader.quit)
+
+    def test_bootloader_with_window_gets_the_image_windowed(self):
+        self.assertTrue(self.send())
+        self.assert_image_received()
+        self.assertEqual(self.FRAME_COUNT, self.bootloader.frames_written)
+
+    def test_frame_numbers_wrap_after_255(self):
+        self.bootloader.window = 127
+        self.bootloader.corrupt_frame = 300
+        self.assertTrue(self.send(600))
+        self.assert_image_received(600)
+
+    def test_bad_frame_is_resent_from_the_nak(self):
+        self.bootloader.corrupt_frame = 5
+        self.assertTrue(self.send())
+        self.assert_image_received()
+        self.assertGreater(self.bootloader.frames_written, self.FRAME_COUNT)
+
+    def test_last_frame_is_resent_when_its_ack_is_lost(self):
+        self.bootloader.lose_ack_of_frame = self.FRAME_COUNT
+        self.assertTrue(self.send())
+        self.assert_image_received()
+        self.assertEqual(self.FRAME_COUNT + 1, self.bootloader.frames_written)
+
+    def test_bootloader_without_window_gets_plain_xmodem(self):
+        self.bootloader.window = 0
+        self.assertTrue(self.send())
+        self.assert_image_received()
+
+    def test_transfer_is_cancelled_when_every_frame_is_naked(self):
+        self.bootloader.always_nak = True
+        self.assertFalse(self.send())
+        self.assertFalse(self.bootloader.quit)
+        self.assertEqual("cli", self.bootloader.mode)  # CAN CAN CAN was sent
+
+    def test_transfer_fails_when_the_bootloader_cancels(self):
+        self.bootloader.cancel_at_frame = 4
+        self.assertFalse(self.send())
+        self.assertFalse(self.bootloader.quit)
+
+    def test_module_is_not_restarted_when_the_image_is_rejected(self):
+        self.bootloader.reject_image = True
+        self.assertFalse(self.send())
+        self.assertFalse(self.bootloader.quit)
+
+
+if __name__ == "__main__":
+    unittest.main()

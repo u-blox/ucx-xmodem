@@ -26,6 +26,15 @@ python xmodem.py COM3 firmware.bin 3000000
 python xmodem.py /dev/ttyUSB0 firmware.bin 115200
 ```
 
+```bash
+# Windowed XMODEM-1K through the bootloader (faster at high baud rates)
+python xmodem.py --windowed COM3 firmware.bin 921600
+```
+
+`--windowed` (`-w`) enters the bootloader with `AT+USYBL` and uses its windowed
+transfer, or plain XMODEM-1K if the bootloader does not support it. See
+[Windowed XMODEM](README.md#windowed-xmodem---windowed).
+
 ### Parameters
 
 | Parameter | Description | Default |

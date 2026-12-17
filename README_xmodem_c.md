@@ -37,6 +37,15 @@ xmodem.exe COM3 firmware.bin
 xmodem.exe COM3 firmware.bin 3000000
 ```
 
+```bash
+# Windowed XMODEM-1K through the bootloader (faster at high baud rates)
+xmodem.exe --windowed COM3 firmware.bin 921600
+```
+
+`--windowed` (`-w`) enters the bootloader with `AT+USYBL` and uses its windowed
+transfer, or plain XMODEM-1K if the bootloader does not support it. See
+[Windowed XMODEM](README.md#windowed-xmodem---windowed).
+
 ### Parameters
 
 | Parameter | Description | Default |
