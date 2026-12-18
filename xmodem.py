@@ -8,12 +8,18 @@ Includes robust error handling and buffer management.
 
 Usage: python xmodem.py COM3 firmware.bin [115200]
        python xmodem.py --windowed COM3 firmware.bin [921600]
+       python xmodem.py --bootloader COM3 firmware.bin [921600]
        python xmodem.py --version
 
 --windowed uses the windowed XMODEM-1K transfer of the bootloader command line
 ('w' command, entered with AT+USYBL), which does not wait for the ACK of each
 frame, and plain XMODEM-1K ('x') if the bootloader does not support it. See
 https://github.com/u-blox/u-connectClient/blob/master/docs/WINDOWED_XMODEM.md
+
+--bootloader is for a module that is already at the '>' prompt of the bootloader
+command line, entered with SWITCH_1 and SWITCH_2 pressed during reset. No AT
+command is sent, so it does not need u-connectXpress to run on the module. The
+prompt is also detected without the option when the module answers AT with it.
 """
 
 import os
@@ -104,29 +110,42 @@ class XModemSender:
         # Send End of Transmission
         return self._send_eot(close)
 
-    def send_file_cli(self, filename):
-        """Send file through the bootloader CLI, entered with AT+USYBL.
+    def send_file_cli(self, filename, windowed=True, baudrate=None):
+        """Send file through the bootloader CLI, entered with AT+USYBL or with
+        SWITCH_1 and SWITCH_2.
 
         Uses windowed XMODEM-1K ('w') with the window that the bootloader
-        reports, or XMODEM-1K ('x') if the bootloader answers ERROR to 'w'.
-        The module is restarted with 'q' when the bootloader accepts the image.
+        reports, or XMODEM-1K ('x') if windowed is False or the bootloader
+        answers ERROR to 'w'. With baudrate the bootloader is first told to
+        change its baud rate ('r'). The module is restarted with 'q' when the
+        bootloader accepts the image.
         """
         if not os.path.exists(filename):
             print(f"Error: File '{filename}' not found")
             return False
 
-        # The first CR may hit a stray byte and give ERROR before the prompt
-        if (self._cli_command(b"\r", "> ", self.CLI_TIMEOUT) < 0
-                and self._cli_command(b"\r", "> ", self.CLI_TIMEOUT) < 0):
+        if not self._cli_prompt():
             print("Error: No bootloader prompt")
             return False
 
-        window = self._cli_command(b"w\r", "C", self.CLI_TIMEOUT)
+        if baudrate and baudrate != self.serial.baudrate:
+            print(f"Changing the bootloader baud rate to {baudrate}...")
+            self.serial.write(f"r {baudrate}\r".encode())
+            self.serial.flush()
+            time.sleep(0.5)
+            self.serial.baudrate = baudrate
+            self.serial.reset_input_buffer()
+            if not self._cli_prompt():
+                print(f"Error: No bootloader prompt at {baudrate} baud")
+                return False
+
+        window = self._cli_command(b"w\r", "C", self.CLI_TIMEOUT) if windowed else 0
         if window >= 2:
             ok = self._send_windowed(filename, min(window, self.MAX_WINDOW))
         else:
-            print("Bootloader has no windowed transfer, using XMODEM-1K")
-            self._cli_wait_for("> ", self.CLI_TIMEOUT)
+            if windowed:
+                print("Bootloader has no windowed transfer, using XMODEM-1K")
+                self._cli_wait_for("> ", self.CLI_TIMEOUT)
             self.serial.write(b"x\r")
             self.serial.flush()
             ok = self.send_file(filename, close=False)
@@ -174,6 +193,12 @@ class XModemSender:
                 return window
             if "ERROR" in line:
                 return -1
+
+    def _cli_prompt(self):
+        """Send CR until the bootloader CLI answers with its prompt."""
+        # The first CR may hit a stray byte and give ERROR before the prompt
+        return (self._cli_command(b"\r", "> ", self.CLI_TIMEOUT) >= 0
+                or self._cli_command(b"\r", "> ", self.CLI_TIMEOUT) >= 0)
 
     def _cli_command(self, command, end, timeout):
         self.serial.write(command)
@@ -422,11 +447,16 @@ class XModemSender:
         return crc
 
 
-def ublox_firmware_update(port, firmware_file, baudrate=115200, debug=False, windowed=False):
+def ublox_firmware_update(port, firmware_file, baudrate=115200, debug=False, windowed=False,
+                          bootloader=False):
     """Update u-blox module firmware using XMODEM-1K.
 
     With windowed=True the bootloader CLI is entered with AT+USYBL and the
     windowed transfer is used if the bootloader supports it.
+
+    With bootloader=True the module must already be at the prompt of the
+    bootloader CLI (SWITCH_1 and SWITCH_2 pressed during reset) and no AT
+    command is sent. The prompt is also detected when bootloader is False.
     """
     print(f"u-blox Module Firmware Update Tool v{__version__}")
     print("=" * 40)
@@ -445,7 +475,7 @@ def ublox_firmware_update(port, firmware_file, baudrate=115200, debug=False, win
         at_serial.reset_input_buffer()
 
         module_ready = False
-        for probe in range(10):
+        for probe in range(0 if bootloader else 10):
             at_serial.write(b"AT\r")
             time.sleep(0.5)
             probe_resp = at_serial.read(64)
@@ -455,43 +485,54 @@ def ublox_firmware_update(port, firmware_file, baudrate=115200, debug=False, win
             if b"OK" in probe_resp:
                 module_ready = True
                 break
+            if probe_resp.endswith(b"> "):
+                # The bootloader CLI answers AT with ERROR and its prompt
+                bootloader = True
+                break
             time.sleep(1)
             at_serial.reset_input_buffer()
 
-        if not module_ready:
+        if not module_ready and not bootloader:
             print("Error: Module not responding to AT commands")
             at_serial.close()
             return False
-
-        if windowed:
-            print(f"Entering the bootloader at {baudrate} baud...")
-            # The bootloader CLI restarts the module after 10 s without a command
-            at_serial.timeout = 1
-            at_serial.write(f"AT+USYBL={baudrate}\r".encode())
-        else:
-            print(f"Entering XMODEM mode at {baudrate} baud...")
-            at_serial.write(f"AT+USYFWUS={baudrate}\r".encode())
-
-        response = at_serial.read(100)
-        if b"OK" not in response:
-            print(f"Warning: Unexpected response: {response}")
-
-        time.sleep(2)
-
-        # Step 2: Change baud rate in-place (no close/reopen to avoid DTR/RTS toggle resetting the module)
-        print(f"Starting XMODEM-1K transfer at {baudrate} baud...")
-        at_serial.baudrate = baudrate
-        at_serial.reset_input_buffer()
 
         xmodem = XModemSender.__new__(XModemSender)
         xmodem.serial = at_serial
         xmodem.debug = debug
 
-        if windowed:
-            success = xmodem.send_file_cli(firmware_file)
+        if bootloader:
+            # The bootloader CLI restarts the module after 10 s without a command
+            print("Module is in the bootloader, no AT command is sent")
+            print(f"Starting XMODEM-1K transfer at {baudrate} baud...")
+            success = xmodem.send_file_cli(firmware_file, windowed, baudrate)
             at_serial.close()
         else:
-            success = xmodem.send_file(firmware_file)
+            if windowed:
+                print(f"Entering the bootloader at {baudrate} baud...")
+                # The bootloader CLI restarts the module after 10 s without a command
+                at_serial.timeout = 1
+                at_serial.write(f"AT+USYBL={baudrate}\r".encode())
+            else:
+                print(f"Entering XMODEM mode at {baudrate} baud...")
+                at_serial.write(f"AT+USYFWUS={baudrate}\r".encode())
+
+            response = at_serial.read(100)
+            if b"OK" not in response:
+                print(f"Warning: Unexpected response: {response}")
+
+            time.sleep(2)
+
+            # Step 2: Change baud rate in-place (no close/reopen to avoid DTR/RTS toggle resetting the module)
+            print(f"Starting XMODEM-1K transfer at {baudrate} baud...")
+            at_serial.baudrate = baudrate
+            at_serial.reset_input_buffer()
+
+            if windowed:
+                success = xmodem.send_file_cli(firmware_file)
+                at_serial.close()
+            else:
+                success = xmodem.send_file(firmware_file)
         if success:
             print("\nFirmware update completed successfully!")
             # Step 3: Check new firmware version
@@ -538,27 +579,32 @@ def main():
 
     debug = False
     windowed = False
-    while args and args[0] in ("--debug", "-d", "--windowed", "-w"):
+    bootloader = False
+    while args and args[0] in ("--debug", "-d", "--windowed", "-w", "--bootloader", "-b"):
         if args[0] in ("--debug", "-d"):
             debug = True
-        else:
+        elif args[0] in ("--windowed", "-w"):
             windowed = True
+        else:
+            bootloader = True
         args.pop(0)
 
     if len(args) < 2:
         print(f"XMODEM Sender for u-blox Module Firmware Updates (v{__version__})")
-        print("Usage: python xmodem.py [--debug|-d] [--windowed|-w] <port> <firmware_file> [baud_rate]")
+        print("Usage: python xmodem.py [--debug|-d] [--windowed|-w] [--bootloader|-b] <port> <firmware_file> [baud_rate]")
         print("       python xmodem.py --version")
         print("")
         print("Options:")
-        print("  --debug, -d    Verbose protocol logging for troubleshooting")
-        print("  --windowed, -w Windowed XMODEM-1K through the bootloader (AT+USYBL), if it supports it")
-        print("  --version, -v  Print tool version and exit")
+        print("  --debug, -d      Verbose protocol logging for troubleshooting")
+        print("  --windowed, -w   Windowed XMODEM-1K through the bootloader (AT+USYBL), if it supports it")
+        print("  --bootloader, -b Module is at the bootloader prompt (SWITCH_1 and SWITCH_2), no AT command is sent")
+        print("  --version, -v    Print tool version and exit")
         print("")
         print("Examples:")
         print("  python xmodem.py COM3 firmware.bin")
         print("  python xmodem.py COM3 firmware.bin 115200")
         print("  python xmodem.py --windowed COM3 firmware.bin 921600")
+        print("  python xmodem.py --bootloader COM3 firmware.bin 921600")
         print("  python xmodem.py --debug COM22 firmware.bin")
         return 1
 
@@ -575,7 +621,8 @@ def main():
     firmware_file = args[1]
     baudrate = int(args[2]) if len(args) > 2 else 115200
 
-    success = ublox_firmware_update(port, firmware_file, baudrate, debug=debug, windowed=windowed)
+    success = ublox_firmware_update(port, firmware_file, baudrate, debug=debug, windowed=windowed,
+                                    bootloader=bootloader)
     return 0 if success else 1
 
 

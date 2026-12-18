@@ -53,6 +53,9 @@ class FakeBootloader:
         self.cancel_at_frame = 0
         self.reject_image = False
         self.quit = False
+        self.baudrate = 115200  # Of the host
+        self.device_baudrate = 115200
+        self.commands = []
 
     # pyserial interface used by XModemSender
     def read(self, size=1):
@@ -64,6 +67,8 @@ class FakeBootloader:
         return data
 
     def write(self, data):
+        if self.baudrate != self.device_baudrate:
+            return len(data)  # Framing errors only
         self.tx += data
         self._run()
         return len(data)
@@ -111,8 +116,11 @@ class FakeBootloader:
 
     def _command(self, line):
         self.rx += line + b"\r\n"
+        self.commands.append(line)
         if line == b"":
             self.rx += b"> "
+        elif line.startswith(b"r "):
+            self.device_baudrate = int(line[2:])
         elif line == b"w" and self.window:
             self.rx += f"W{self.window}\r\nC".encode()
             self.mode = "windowed"
@@ -249,6 +257,49 @@ class WindowedXmodemTest(unittest.TestCase):
         self.bootloader.reject_image = True
         self.assertFalse(self.send())
         self.assertFalse(self.bootloader.quit)
+
+    # The module is already in the bootloader CLI (SWITCH_1 and SWITCH_2)
+    def update(self, **options):
+        self.image = bytes(i & 0xFF for i in range(self.FRAME_COUNT * DATA_SIZE - 100))
+        handle, path = tempfile.mkstemp(suffix=".bin")
+        self.addCleanup(os.remove, path)
+        with os.fdopen(handle, "wb") as f:
+            f.write(self.image)
+        serial = mock.Mock()
+        serial.Serial.return_value = self.bootloader
+        with mock.patch.object(xmodem, "serial", serial), mock.patch("builtins.print"):
+            return xmodem.ublox_firmware_update("COM3", path, **options)
+
+    def commands(self):
+        """The commands up to the restart; the version check follows it."""
+        commands = self.bootloader.commands
+        return commands[:commands.index(b"q") + 1]
+
+    def test_option_sends_plain_xmodem_and_no_at_command(self):
+        self.assertTrue(self.update(bootloader=True))
+        self.assert_image_received()
+        self.assertEqual([b"", b"x", b"q"], self.commands())
+
+    def test_prompt_is_detected_when_at_is_answered_by_the_bootloader(self):
+        self.assertTrue(self.update())
+        self.assert_image_received()
+        self.assertEqual([b"AT", b"", b"x", b"q"], self.commands())
+
+    def test_baud_rate_is_changed_before_the_transfer(self):
+        self.assertTrue(self.update(baudrate=921600, bootloader=True))
+        self.assert_image_received()
+        self.assertEqual([b"", b"r 921600", b"", b"x", b"q"], self.commands())
+        self.assertEqual(921600, self.bootloader.baudrate)
+
+    def test_windowed_transfer_from_the_prompt(self):
+        self.assertTrue(self.update(bootloader=True, windowed=True))
+        self.assert_image_received()
+        self.assertEqual([b"", b"w", b"q"], self.commands())
+
+    def test_update_fails_without_a_prompt(self):
+        self.bootloader.device_baudrate = 9600
+        self.assertFalse(self.update(bootloader=True))
+        self.assertEqual(b"", bytes(self.bootloader.received))
 
 
 if __name__ == "__main__":
