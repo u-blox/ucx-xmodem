@@ -8,6 +8,7 @@ https://github.com/u-blox/u-connectClient/blob/master/docs/WINDOWED_XMODEM.md
 """
 
 import os
+import shutil
 import struct
 import tempfile
 import unittest
@@ -300,6 +301,258 @@ class WindowedXmodemTest(unittest.TestCase):
         self.bootloader.device_baudrate = 9600
         self.assertFalse(self.update(bootloader=True))
         self.assertEqual(b"", bytes(self.bootloader.received))
+
+
+class FakeOdinW2:
+    """A serial port with an ODIN-W2 behind it: application, bootloader prompt and XMODEM receiver.
+
+    The bootloader takes XMODEM-CRC16 with 128-byte packets. AT+UFWUPD restarts
+    the module into the receiver without an OK. In rescue mode the baud rate is
+    given in hex and the transfer is started with 'x <address>'.
+    """
+
+    SOH = 0x01
+    DATA_SIZE = 128
+    FRAME_SIZE = DATA_SIZE + 5
+
+    def __init__(self, clock, mode="app"):
+        self.clock = clock
+        self.mode = mode  # app, cli or xmodem
+        self.timeout = None
+        self.rx = bytearray()
+        self.tx = bytearray()
+        self.expected = 1
+        self.received = bytearray()
+        self.commands = []
+        self.quit = False
+        self.baudrate = 115200  # Of the host
+        self.device_baudrate = 115200
+        self.address = None
+        self.model = b"ODIN-W2"  # Answer to AT+GMM, b"" for ERROR
+        self.type_code = b"ODIN-W262-04B-00"  # Answer to ATI0
+        self.signed = False  # AT+UFWUPD needs id, size, signature, name and flags
+        self.ufwupd = None
+
+    def read(self, size=1):
+        if not self.rx:
+            self.clock.sleep(self.timeout or 1)
+            return b""
+        data = bytes(self.rx[:size])
+        del self.rx[:size]
+        return data
+
+    def write(self, data):
+        if self.baudrate != self.device_baudrate:
+            return len(data)  # Framing errors only
+        self.tx += data
+        self._run()
+        return len(data)
+
+    def flush(self):
+        pass
+
+    def reset_input_buffer(self):
+        # The 'C' is sent repeatedly until the first packet
+        if self.mode == "xmodem" and self.expected == 1 and self.baudrate == self.device_baudrate:
+            self.rx[:] = b"C"
+        else:
+            self.rx.clear()
+
+    def reset_output_buffer(self):
+        pass
+
+    def close(self):
+        pass
+
+    def _run(self):
+        while self.tx:
+            if self.mode == "xmodem":
+                if self.tx[0] == EOT:
+                    del self.tx[:1]
+                    self.rx += bytes([ACK])
+                    self.mode = "cli" if self.address is not None else "app"
+                elif self.tx[0] == STX:
+                    self.tx.clear()
+                    self.rx += bytes([CAN])  # 1K packets are not supported
+                elif len(self.tx) < self.FRAME_SIZE:
+                    return
+                else:
+                    frame = bytes(self.tx[:self.FRAME_SIZE])
+                    del self.tx[:self.FRAME_SIZE]
+                    self._frame(frame)
+                continue
+            if b"\r" not in self.tx:
+                return
+            line, _, rest = bytes(self.tx).partition(b"\r")
+            self.tx[:] = rest
+            self.commands.append(line)
+            if self.mode == "app":
+                self._at_command(line)
+            else:
+                self._cli_command(line)
+
+    def _at_command(self, line):
+        if line == b"AT":
+            self.rx += b"AT\r\nOK\r\n"
+        elif line == b"AT+GMM" and self.model:
+            self.rx += b"AT+GMM\r\r\n\"" + self.model + b"\"\r\nOK\r\n"
+        elif line == b"ATI0":
+            self.rx += b"ATI0\r\r\n\"" + self.type_code + b"\"\r\nOK\r\n"
+        elif line == b"AT+GMR":
+            self.rx += b"AT+GMR\r\n\"9.0.0\"\r\nOK\r\n"
+        elif line.startswith(b"AT+UFWUPD=0,"):
+            # Restart into the bootloader at the given baud rate, no OK
+            self.ufwupd = line.split(b",")
+            if self.signed and len(self.ufwupd) != 7:
+                self.rx += b"ERROR\r\n"
+                return
+            self.device_baudrate = int(self.ufwupd[1])
+            self.mode = "xmodem"
+        else:
+            self.rx += b"ERROR\r\n"
+
+    def _cli_command(self, line):
+        if line == b"":
+            self.rx += b"\r\n>"
+        elif line.startswith(b"r "):
+            self.device_baudrate = int(line[2:], 16)
+        elif line.startswith(b"x "):
+            self.address = int(line[2:], 16)
+            self.rx += b"C"
+            self.mode = "xmodem"
+        elif line == b"q":
+            self.quit = True
+            self.mode = "app"
+            self.device_baudrate = 115200
+        else:
+            self.rx += b"\r\nERROR\r\n>"
+
+    def _frame(self, frame):
+        assert frame[0] == self.SOH and frame[1] ^ frame[2] == 0xFF
+        data = frame[3:3 + self.DATA_SIZE]
+        assert struct.unpack(">H", frame[-2:])[0] == xmodem.XModemSender._calculate_crc16(None, data)
+        if frame[1] == self.expected & 0xFF:
+            self.received += data
+            self.expected += 1
+        self.rx += bytes([ACK])
+
+
+class OdinW2Test(unittest.TestCase):
+    IMAGE_SIZE = 300 * 128 - 50  # More than 255 packets: the packet number wraps
+
+    def setUp(self):
+        self.clock = FakeClock()
+        patcher = mock.patch.multiple(xmodem.time, monotonic=self.clock.monotonic, sleep=self.clock.sleep)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def update(self, device, name="ODIN-W26X.bin", **options):
+        self.module = device
+        self.image = bytes((i * 5 + i // 253) & 0xFF for i in range(self.IMAGE_SIZE))
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory)
+        self.path = os.path.join(directory, name)
+        with open(self.path, "wb") as f:
+            f.write(self.image)
+        serial = mock.Mock()
+        serial.Serial.return_value = device
+        with mock.patch.object(xmodem, "serial", serial), mock.patch("builtins.print"):
+            return xmodem.ublox_firmware_update("COM3", self.path, **options)
+
+    def assert_image_received(self):
+        received = bytes(self.module.received)
+        self.assertEqual(300 * 128, len(received))
+        self.assertEqual(self.image, received[:len(self.image)])
+        self.assertEqual(b"\x1A" * 50, received[len(self.image):])
+
+    def test_application_is_updated_with_ufwupd_and_128_byte_packets(self):
+        self.assertTrue(self.update(FakeOdinW2(self.clock)))
+        self.assert_image_received()
+        self.assertEqual([b"AT", b"AT+GMM", b"AT+UFWUPD=0,115200"], self.module.commands[:3])
+
+    def test_module_is_detected_with_ati0_when_gmm_is_not_answered(self):
+        module = FakeOdinW2(self.clock)
+        module.model = b""
+        self.assertTrue(self.update(module))
+        self.assert_image_received()
+        self.assertEqual([b"AT", b"AT+GMM", b"ATI0", b"AT+UFWUPD=0,115200"], self.module.commands[:4])
+
+    def test_baud_rate_is_given_to_ufwupd(self):
+        self.assertTrue(self.update(FakeOdinW2(self.clock), baudrate=921600, module="odin-w2"))
+        self.assert_image_received()
+        self.assertEqual(b"AT+UFWUPD=0,921600", self.module.commands[1])
+
+    def test_unknown_model_gets_the_u_connectxpress_procedure(self):
+        module = FakeOdinW2(self.clock)
+        module.model = b"NORA-W36"
+        self.update(module)
+        self.assertIn(b"AT+USYFWUS=115200", self.module.commands)
+        self.assertNotIn(b"AT+UFWUPD=0,115200", self.module.commands)
+
+    def test_signed_module_gets_size_signature_and_name(self):
+        module = FakeOdinW2(self.clock)
+        module.model = b"NINA-W15"
+        module.signed = True
+        signature = "Z2f8x9cJbR1vMWkqg5o33KaIX1KwWe9L31y1Mw55ubtvXLcGwfN/RlSIA\neaGZNfnQumLqKckY6+A==\n"
+        self.addCleanup(lambda: None)
+        with tempfile.TemporaryDirectory() as directory:
+            signature_file = os.path.join(directory, "NINA-W15X-SI-4.0.0-006.txt")
+            with open(signature_file, "w") as f:
+                f.write(signature)
+            self.assertTrue(self.update(module, name="NINA-W15X-SW-4.0.0-006.bin", signature_file=signature_file))
+        self.assert_image_received()
+        self.assertEqual([b"AT+UFWUPD=0", b"115200", b"0", str(self.IMAGE_SIZE).encode(),
+                          signature.replace("\n", "").encode(), b"NINA-W15X-SW-4.0.0-006", b"rwx"],
+                         self.module.ufwupd)
+
+    def test_signature_file_next_to_the_image_is_used(self):
+        self.assertEqual(None, xmodem.read_signature(os.path.join("nowhere", "NINA-W15X-SW-4.0.0-006.bin")))
+        with tempfile.TemporaryDirectory() as directory:
+            with open(os.path.join(directory, "NINA-W15X-SI-4.0.0-006.txt"), "w") as f:
+                f.write("abc\r\ndef==\r\n")
+            self.assertEqual("abcdef==", xmodem.read_signature(os.path.join(directory, "NINA-W15X-SW-4.0.0-006.bin")))
+
+    def test_signed_module_is_not_updated_without_a_signature(self):
+        module = FakeOdinW2(self.clock)
+        module.model = b"NINA-W15"
+        module.signed = True
+        self.assertFalse(self.update(module, name="NINA-W15X-SW-4.0.0-006.bin"))
+        self.assertEqual([b"AT", b"AT+GMM"], self.module.commands)
+        self.assertFalse(self.update(module, module="nina-w15", bootloader=True))
+
+    def test_rescue_mode_uses_hex_baud_rate_and_the_application_address(self):
+        self.assertTrue(self.update(FakeOdinW2(self.clock, mode="cli"), baudrate=921600, bootloader=True,
+                                    module="odin-w2"))
+        self.assert_image_received()
+        commands = self.module.commands
+        self.assertEqual([b"", b"r E1000", b"", b"x 0x8010000", b"q"], commands[:commands.index(b"q") + 1])
+        self.assertEqual(0x08010000, self.module.address)
+        self.assertTrue(self.module.quit)
+
+    def test_rescue_mode_is_detected_when_at_is_answered_by_the_prompt(self):
+        self.assertTrue(self.update(FakeOdinW2(self.clock, mode="cli"), module="odin-w2"))
+        self.assert_image_received()
+        self.assertIn(b"x 0x8010000", self.module.commands)
+        self.assertNotIn(b"AT+UFWUPD=0,115200", self.module.commands)
+
+    def test_unsupported_baud_rate_and_windowed_are_rejected(self):
+        self.assertFalse(self.update(FakeOdinW2(self.clock), baudrate=1000000))
+        self.assertFalse(self.update(FakeOdinW2(self.clock), windowed=True))
+        self.assertEqual([b"AT", b"AT+GMM"], self.module.commands)
+        self.assertFalse(self.update(FakeOdinW2(self.clock), module="nina-b1"))
+        self.assertEqual([], self.module.commands)
+
+    def test_other_modules_still_get_1k_packets(self):
+        module = FakeOdinW2(self.clock, mode="xmodem")
+        sender = xmodem.XModemSender.__new__(xmodem.XModemSender)
+        sender.serial = module
+        sender.debug = False
+        handle, path = tempfile.mkstemp(suffix=".bin")
+        self.addCleanup(os.remove, path)
+        with os.fdopen(handle, "wb") as f:
+            f.write(b"x" * 2000)
+        with mock.patch("builtins.print"):
+            self.assertFalse(sender.send_file(path, close=False))  # The ODIN-W2 receiver cancels STX packets
 
 
 if __name__ == "__main__":
