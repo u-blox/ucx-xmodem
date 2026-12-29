@@ -43,6 +43,10 @@ Tools are validated against u-blox short-range modules running u-connectXpress:
 Any other u-blox module that exposes the `AT+USYFWUS=<baudrate>` AT command
 should also work, but only the modules above are CI-validated.
 
+**ODIN-W2** (ODIN-W26x, the older generation of u-connectXpress) has a
+different bootloader and is supported by the Python tool with `--odin-w2`, see
+[ODIN-W2](#odin-w2---odin-w2). This has not been run on hardware yet.
+
 ---
 
 ## Quick start (Python)
@@ -120,12 +124,13 @@ banner.
 
 ```text
 Usage: xmodem.exe        [--debug|-d] [--windowed|-w] [--bootloader|-b] <port> <firmware_file> [baud_rate]
-       python xmodem.py  [--debug|-d] [--windowed|-w] [--bootloader|-b] <port> <firmware_file> [baud_rate]
+       python xmodem.py  [--debug|-d] [--windowed|-w] [--bootloader|-b] [--odin-w2|-o] <port> <firmware_file> [baud_rate]
 
 Options:
   --debug,      -d  Verbose protocol logging for troubleshooting
   --windowed,   -w  Windowed XMODEM-1K through the bootloader, see below
   --bootloader, -b  Module is at the bootloader prompt, no AT command is sent, see below
+  --odin-w2,    -o  ODIN-W2 module (Python tool only), see below
   --version,    -v  Print tool version and exit
 ```
 
@@ -289,6 +294,35 @@ with the bootloader prompt instead of `OK`, the tools continue from step 2.
 `test_xmodem.py` covers this mode against the simulated bootloader. It has not
 been run on hardware yet; that includes the baud rate change with `r`.
 
+### ODIN-W2 (`--odin-w2`)
+
+ODIN-W2 modules are updated through their own bootloader, which differs from
+the one of the modules above (ODIN-W2 System Integration Manual, UBX-14040040,
+section 2.1):
+
+| | NORA-W36, NORA-B2x, ANNA-B56 | ODIN-W2 |
+|---|---|---|
+| Entered with | `AT+USYFWUS=<baud>`, answered with `OK` | `AT+UFWUPD=0,<baud>`, the module restarts without an `OK` |
+| Packets | XMODEM-1K (1024 bytes) | XMODEM-CRC16 with 128 bytes |
+| Baud rates | 115200 to 3000000 | 115200, 230400, 460800, 921600 |
+| Flow control | none | none |
+| Bootloader prompt | `SWITCH_1` and `SWITCH_2`, `r <baud>`, `x` | rescue mode: `SWITCH_0` and `SWITCH_1` grounded during reset, `r <baud in hex>`, `x 0x8010000` |
+
+```bash
+python xmodem.py --odin-w2 COM22 ODIN-W26X.bin
+python xmodem.py --odin-w2 COM22 ODIN-W26X.bin 921600
+python xmodem.py --odin-w2 --bootloader COM22 ODIN-W26X.bin 921600   # rescue mode
+```
+
+The image is the application binary that is linked at 0x08010000
+(`ODIN-W26X.bin`). The bootloader and the stored settings are not changed.
+`--windowed` is not available for ODIN-W2.
+
+`test_xmodem.py` covers both ODIN-W2 modes against a simulated module. They
+have **not been run on hardware yet**. To be confirmed on a module: the time
+between the restart and the first `C`, the exact prompt of the rescue mode,
+and what the bootloader sends after the last packet.
+
 ---
 
 ## Versioning policy
@@ -382,6 +416,8 @@ git clone --branch 3.6.0 https://github.com/u-blox/ucx-xmodem.git
   successfully` followed by `Firmware update completed successfully!`.
 - No resume / partial-update support. A failed transfer must restart from
   block 1.
+- ODIN-W2 (`--odin-w2`) is in the Python implementation only and is not
+  validated on hardware.
 - The C implementation hard-codes the AT-mode baud at 115200 (the
   bootloader's expected default). If your module's persistent UART baud has
   been changed, restore it with `AT+UMRS` before flashing.

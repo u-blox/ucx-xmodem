@@ -9,6 +9,7 @@ Includes robust error handling and buffer management.
 Usage: python xmodem.py COM3 firmware.bin [115200]
        python xmodem.py --windowed COM3 firmware.bin [921600]
        python xmodem.py --bootloader COM3 firmware.bin [921600]
+       python xmodem.py --odin-w2 COM3 ODIN-W26X.bin [921600]
        python xmodem.py --version
 
 --windowed uses the windowed XMODEM-1K transfer of the bootloader command line
@@ -20,6 +21,13 @@ https://github.com/u-blox/u-connectClient/blob/master/docs/WINDOWED_XMODEM.md
 command line, entered with SWITCH_1 and SWITCH_2 pressed during reset. No AT
 command is sent, so it does not need u-connectXpress to run on the module. The
 prompt is also detected without the option when the module answers AT with it.
+
+--odin-w2 is for ODIN-W2 (ODIN-W26x) modules. Their bootloader is entered with
+AT+UFWUPD=0,<baud>, which restarts the module without an OK, and it takes
+XMODEM-CRC16 with 128-byte packets and no flow control. With --bootloader the
+module must be in rescue mode (SWITCH_0 and SWITCH_1 grounded during reset),
+where the baud rate is given in hex ('r') and the transfer is started with
+'x 0x8010000'.
 """
 
 import os
@@ -60,20 +68,24 @@ class XModemSender:
     CLI_TIMEOUT = 3
     CLI_FINISH_TIMEOUT = 30
 
-    def send_file(self, filename, close=True):
-        """Send file using XMODEM-1K protocol"""
+    # ODIN-W2: XMODEM-CRC16 with 128-byte packets, application at 0x08010000
+    ODIN_W2_BLOCK_SIZE = 128
+    ODIN_W2_ADDRESS = 0x08010000
+    ODIN_W2_BAUD_RATES = (115200, 230400, 460800, 921600)
+
+    def send_file(self, filename, close=True, block_size=1024):
+        """Send file using XMODEM-1K, or XMODEM with 128-byte blocks"""
         if not os.path.exists(filename):
             print(f"Error: File '{filename}' not found")
             return False
 
         file_size = os.path.getsize(filename)
-        block_size = 1024  # Always use XMODEM-1K for firmware
         total_blocks = (file_size + block_size - 1) // block_size
 
         print(f"Sending file: {filename}")
         print(f"File size: {file_size} bytes")
         print(f"Total blocks: {total_blocks}")
-        print("Protocol: XMODEM-1K with CRC-16")
+        print(f"Protocol: XMODEM{'-1K' if block_size == 1024 else ''} with CRC-16, {block_size}-byte blocks")
 
         # Wait for receiver ready signal
         if not self._wait_for_start():
@@ -159,6 +171,45 @@ class XModemSender:
         self.serial.write(b"q\r")
         self.serial.flush()
         return True
+
+    def send_file_odin_w2_cli(self, filename, baudrate=None):
+        """Send file to an ODIN-W2 in rescue mode ('>' prompt of its bootloader).
+
+        The baud rate is changed with 'r <hex>', the transfer is started with
+        'x <address>' and the module is restarted with 'q'.
+        """
+        if not os.path.exists(filename):
+            print(f"Error: File '{filename}' not found")
+            return False
+
+        if not self._odin_w2_prompt():
+            print("Error: No bootloader prompt")
+            return False
+
+        if baudrate and baudrate != self.serial.baudrate:
+            print(f"Changing the bootloader baud rate to {baudrate}...")
+            self.serial.write(f"r {baudrate:X}\r".encode())
+            self.serial.flush()
+            time.sleep(0.5)
+            self.serial.baudrate = baudrate
+            self.serial.reset_input_buffer()
+            if not self._odin_w2_prompt():
+                print(f"Error: No bootloader prompt at {baudrate} baud")
+                return False
+
+        self.serial.write(f"x 0x{self.ODIN_W2_ADDRESS:X}\r".encode())
+        self.serial.flush()
+        if not self.send_file(filename, close=False, block_size=self.ODIN_W2_BLOCK_SIZE):
+            return False
+        time.sleep(0.5)
+        self.serial.write(b"q\r")
+        self.serial.flush()
+        return True
+
+    def _odin_w2_prompt(self):
+        """Send CR until the ODIN-W2 bootloader answers with its '>' prompt."""
+        return (self._cli_command(b"\r", ">", self.CLI_TIMEOUT) >= 0
+                or self._cli_command(b"\r", ">", self.CLI_TIMEOUT) >= 0)
 
     def _read_byte(self, deadline):
         """Read one byte before the deadline (time.monotonic()), or None."""
@@ -352,8 +403,9 @@ class XModemSender:
         return False
 
     def _send_block(self, block_num, data):
-        """Send a single XMODEM-1K block with retries"""
+        """Send a single XMODEM block (1K or 128 bytes) with retries"""
         block_complement = (~block_num) & 0xFF  # Bitwise complement for XMODEM protocol
+        header = self.STX if len(data) == 1024 else self.SOH
 
         # Block 1 may take several seconds while the bootloader erases flash;
         # subsequent blocks are normally acknowledged within ~100 ms.
@@ -365,8 +417,8 @@ class XModemSender:
                 if retry > 0 and self.debug:
                     print(f"\n[XMODEM] Retrying block {block_num} (try {retry + 1}/10)")
 
-                # Build block: STX + block_num + complement + data + CRC16
-                block = bytes([self.STX, block_num, block_complement]) + data
+                # Build block: STX or SOH + block_num + complement + data + CRC16
+                block = bytes([header, block_num, block_complement]) + data
                 crc = self._calculate_crc16(data)
                 block += struct.pack('>H', crc)
                 if self.debug:
@@ -448,7 +500,7 @@ class XModemSender:
 
 
 def ublox_firmware_update(port, firmware_file, baudrate=115200, debug=False, windowed=False,
-                          bootloader=False):
+                          bootloader=False, odin_w2=False):
     """Update u-blox module firmware using XMODEM-1K.
 
     With windowed=True the bootloader CLI is entered with AT+USYBL and the
@@ -457,11 +509,21 @@ def ublox_firmware_update(port, firmware_file, baudrate=115200, debug=False, win
     With bootloader=True the module must already be at the prompt of the
     bootloader CLI (SWITCH_1 and SWITCH_2 pressed during reset) and no AT
     command is sent. The prompt is also detected when bootloader is False.
+
+    With odin_w2=True the module is an ODIN-W2: the bootloader is entered with
+    AT+UFWUPD=0,<baud> and takes 128-byte XMODEM-CRC16 packets. With bootloader
+    it must be in rescue mode (SWITCH_0 and SWITCH_1).
     """
     print(f"u-blox Module Firmware Update Tool v{__version__}")
     print("=" * 40)
     if debug:
         print("[DBG] debug logging enabled")
+    if odin_w2 and windowed:
+        print("Error: ODIN-W2 has no windowed transfer")
+        return False
+    if odin_w2 and baudrate not in XModemSender.ODIN_W2_BAUD_RATES:
+        print(f"Error: ODIN-W2 baud rate must be one of {XModemSender.ODIN_W2_BAUD_RATES}")
+        return False
 
     try:
         # Step 1: Send AT command to enter XMODEM mode
@@ -485,7 +547,7 @@ def ublox_firmware_update(port, firmware_file, baudrate=115200, debug=False, win
             if b"OK" in probe_resp:
                 module_ready = True
                 break
-            if probe_resp.endswith(b"> "):
+            if probe_resp.endswith(b"> ") or (odin_w2 and probe_resp.rstrip().endswith(b">")):
                 # The bootloader CLI answers AT with ERROR and its prompt
                 bootloader = True
                 break
@@ -501,12 +563,27 @@ def ublox_firmware_update(port, firmware_file, baudrate=115200, debug=False, win
         xmodem.serial = at_serial
         xmodem.debug = debug
 
-        if bootloader:
+        if bootloader and odin_w2:
+            print("Module is in the bootloader, no AT command is sent")
+            print(f"Starting XMODEM transfer at {baudrate} baud...")
+            success = xmodem.send_file_odin_w2_cli(firmware_file, baudrate)
+            at_serial.close()
+        elif bootloader:
             # The bootloader CLI restarts the module after 10 s without a command
             print("Module is in the bootloader, no AT command is sent")
             print(f"Starting XMODEM-1K transfer at {baudrate} baud...")
             success = xmodem.send_file_cli(firmware_file, windowed, baudrate)
             at_serial.close()
+        elif odin_w2:
+            # The module restarts into its bootloader without answering OK
+            print(f"Entering the ODIN-W2 bootloader at {baudrate} baud...")
+            at_serial.write(f"AT+UFWUPD=0,{baudrate}\r".encode())
+            at_serial.flush()
+            time.sleep(1)
+            print(f"Starting XMODEM transfer at {baudrate} baud...")
+            at_serial.baudrate = baudrate
+            at_serial.reset_input_buffer()
+            success = xmodem.send_file(firmware_file, block_size=XModemSender.ODIN_W2_BLOCK_SIZE)
         else:
             if windowed:
                 print(f"Entering the bootloader at {baudrate} baud...")
@@ -580,24 +657,28 @@ def main():
     debug = False
     windowed = False
     bootloader = False
-    while args and args[0] in ("--debug", "-d", "--windowed", "-w", "--bootloader", "-b"):
+    odin_w2 = False
+    while args and args[0] in ("--debug", "-d", "--windowed", "-w", "--bootloader", "-b", "--odin-w2", "-o"):
         if args[0] in ("--debug", "-d"):
             debug = True
         elif args[0] in ("--windowed", "-w"):
             windowed = True
+        elif args[0] in ("--odin-w2", "-o"):
+            odin_w2 = True
         else:
             bootloader = True
         args.pop(0)
 
     if len(args) < 2:
         print(f"XMODEM Sender for u-blox Module Firmware Updates (v{__version__})")
-        print("Usage: python xmodem.py [--debug|-d] [--windowed|-w] [--bootloader|-b] <port> <firmware_file> [baud_rate]")
+        print("Usage: python xmodem.py [--debug|-d] [--windowed|-w] [--bootloader|-b] [--odin-w2|-o] <port> <firmware_file> [baud_rate]")
         print("       python xmodem.py --version")
         print("")
         print("Options:")
         print("  --debug, -d      Verbose protocol logging for troubleshooting")
         print("  --windowed, -w   Windowed XMODEM-1K through the bootloader (AT+USYBL), if it supports it")
         print("  --bootloader, -b Module is at the bootloader prompt (SWITCH_1 and SWITCH_2), no AT command is sent")
+        print("  --odin-w2, -o    ODIN-W2 module: AT+UFWUPD and 128-byte XMODEM packets (rescue mode with --bootloader)")
         print("  --version, -v    Print tool version and exit")
         print("")
         print("Examples:")
@@ -605,6 +686,7 @@ def main():
         print("  python xmodem.py COM3 firmware.bin 115200")
         print("  python xmodem.py --windowed COM3 firmware.bin 921600")
         print("  python xmodem.py --bootloader COM3 firmware.bin 921600")
+        print("  python xmodem.py --odin-w2 COM3 ODIN-W26X.bin 921600")
         print("  python xmodem.py --debug COM22 firmware.bin")
         return 1
 
@@ -622,7 +704,7 @@ def main():
     baudrate = int(args[2]) if len(args) > 2 else 115200
 
     success = ublox_firmware_update(port, firmware_file, baudrate, debug=debug, windowed=windowed,
-                                    bootloader=bootloader)
+                                    bootloader=bootloader, odin_w2=odin_w2)
     return 0 if success else 1
 
 
