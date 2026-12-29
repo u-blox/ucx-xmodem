@@ -44,6 +44,17 @@ python xmodem.py --bootloader COM3 firmware.bin 921600
 does not run on the module. See
 [Module at the bootloader prompt](README.md#module-at-the-bootloader-prompt---bootloader).
 
+### First generation modules
+
+ODIN-W2 and NINA-W13 / NINA-W15 are detected with `AT+GMM` and updated with their own
+procedure (`AT+UFWUPD`, 128-byte packets). `--module <name>` selects the procedure by hand and
+`--signature <file>` gives the signature file of a signed image. See the main README.
+
+```bash
+python xmodem.py COM3 ODIN-W26X.bin 921600
+python xmodem.py --module odin-w2 --bootloader COM3 ODIN-W26X.bin 921600
+```
+
 ### Parameters
 
 | Parameter | Description | Default |

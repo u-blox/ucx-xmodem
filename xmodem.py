@@ -9,7 +9,8 @@ Includes robust error handling and buffer management.
 Usage: python xmodem.py COM3 firmware.bin [115200]
        python xmodem.py --windowed COM3 firmware.bin [921600]
        python xmodem.py --bootloader COM3 firmware.bin [921600]
-       python xmodem.py --odin-w2 COM3 ODIN-W26X.bin [921600]
+       python xmodem.py --module odin-w2 COM3 ODIN-W26X.bin [921600]
+       python xmodem.py --module nina-w15 COM3 NINA-W15X-SW-5.0.0-001.bin
        python xmodem.py --version
 
 --windowed uses the windowed XMODEM-1K transfer of the bootloader command line
@@ -22,12 +23,19 @@ command line, entered with SWITCH_1 and SWITCH_2 pressed during reset. No AT
 command is sent, so it does not need u-connectXpress to run on the module. The
 prompt is also detected without the option when the module answers AT with it.
 
---odin-w2 is for ODIN-W2 (ODIN-W26x) modules. Their bootloader is entered with
-AT+UFWUPD=0,<baud>, which restarts the module without an OK, and it takes
-XMODEM-CRC16 with 128-byte packets and no flow control. With --bootloader the
-module must be in rescue mode (SWITCH_0 and SWITCH_1 grounded during reset),
-where the baud rate is given in hex ('r') and the transfer is started with
-'x 0x8010000'.
+--module selects the update procedure. The default, auto, asks the module for
+its model (AT+GMM, or ATI0) and uses the matching profile of MODULE_PROFILES:
+
+  ucx       u-connectXpress modules (NORA-W36, NORA-B26/B27, ANNA-B56):
+            AT+USYFWUS=<baud>, XMODEM-1K. Used when the type is not known.
+  odin-w2   ODIN-W2 (ODIN-W26x): AT+UFWUPD=0,<baud>, which restarts the module
+            without an OK, then XMODEM-CRC16 with 128-byte packets. With
+            --bootloader the module must be in rescue mode (SWITCH_0 and
+            SWITCH_1 grounded during reset), where the baud rate is given in
+            hex ('r') and the transfer is started with 'x 0x8010000'.
+  nina-w15  NINA-W13 and NINA-W15: AT+UFWUPD=0,<baud>,<id>,<size>,<signature>,
+            <name>,rwx with the signature of the -SI- text file of the software
+            package (--signature), then XMODEM-CRC16 with 128-byte packets.
 """
 
 import os
@@ -43,6 +51,115 @@ __version__ = "3.6.0"
 # `serial` (pyserial) is imported lazily inside main() so that `--version`
 # and the usage banner work without requiring pyserial to be installed.
 serial = None  # type: ignore
+
+# Update procedure per module family. "match" are the prefixes of the model
+# that the module reports with AT+GMM or ATI0. Add an entry for another first generation
+# module after checking its system integration manual.
+#   entry:      "usyfwus"        AT+USYFWUS=<baud>, answered with OK
+#               "ufwupd"         AT+UFWUPD=0,<baud>, the module restarts without an OK
+#               "ufwupd-signed"  AT+UFWUPD=0,<baud>,<id>,<size>,<signature>,<name>,<flags>
+#   block_size: XMODEM packet size, 1024 (XMODEM-1K) or 128
+#   baud_rates: allowed transfer baud rates, None for no check
+#   prompt:     "ucx" or "odin-w2" bootloader prompt for --bootloader, None if not supported
+MODULE_PROFILES = {
+    "ucx": {
+        "match": (),
+        "entry": "usyfwus",
+        "block_size": 1024,
+        "baud_rates": None,
+        "prompt": "ucx",
+    },
+    "odin-w2": {
+        "match": ("ODIN-W2",),
+        "entry": "ufwupd",
+        "block_size": 128,
+        "baud_rates": (115200, 230400, 460800, 921600),
+        "prompt": "odin-w2",
+    },
+    "nina-w15": {
+        "match": ("NINA-W13", "NINA-W15"),
+        "entry": "ufwupd-signed",
+        "block_size": 128,
+        "baud_rates": (115200, 230400, 460800, 921600),
+        "prompt": None,
+    },
+}
+DEFAULT_MODULE = "ucx"
+SIGNED_NAME_MAX = 22
+
+
+def detect_module(module_type):
+    """Return the profile name for the model that AT+GMM or ATI0 reports."""
+    for name, profile in MODULE_PROFILES.items():
+        if any(module_type.upper().startswith(prefix) for prefix in profile["match"]):
+            return name
+    return DEFAULT_MODULE
+
+
+def low_latency(port, name):
+    """Shorten the wait for the short replies (ACK) of the module on FTDI adapters.
+
+    The FTDI latency timer is 16 ms by default, which is added to every packet.
+    On Linux the port is set to low latency. On Windows the timer is a driver
+    setting that needs administrator rights, so only a hint is printed.
+    """
+    try:
+        if sys.platform.startswith("linux"):
+            port.set_low_latency_mode(True)
+        elif sys.platform == "win32":
+            import winreg
+            root = r"SYSTEM\CurrentControlSet\Enum\FTDIBUS"
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, root) as bus:
+                for index in range(winreg.QueryInfoKey(bus)[0]):
+                    key = root + "\\" + winreg.EnumKey(bus, index) + r"\0000\Device Parameters"
+                    try:
+                        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key) as parameters:
+                            if winreg.QueryValueEx(parameters, "PortName")[0].upper() != name.upper():
+                                continue
+                            latency = winreg.QueryValueEx(parameters, "LatencyTimer")[0]
+                    except OSError:
+                        continue
+                    if latency > 2:
+                        print(f"Note: The FTDI latency timer of {name} is {latency} ms, which slows the transfer down.")
+                        print("      Set it to 1 in Device Manager (Port Settings, Advanced), or as administrator:")
+                        print(f'      reg add "HKLM\\{key}" /v LatencyTimer /t REG_DWORD /d 1 /f')
+                    return
+    except Exception:
+        pass  # Not an FTDI adapter, or not supported: the transfer works without it
+
+
+def read_model(port):
+    """Ask the module for its model with AT+GMM, or ATI0. Returns "" if it does not tell."""
+    for command in (b"AT+GMM\r", b"ATI0\r"):
+        port.reset_input_buffer()
+        port.write(command)
+        time.sleep(0.5)
+        text = port.read(64).decode('utf-8', errors='replace')
+        if "OK" not in text:
+            continue
+        for line in text.splitlines():
+            line = line.strip().strip('"')
+            if line and line != "OK" and not line.upper().startswith("AT"):
+                return line
+    return ""
+
+
+def read_signature(firmware_file, signature_file=None):
+    """Return the base64 signature of a signed image, or None.
+
+    Without signature_file the -SI- text file next to the image is used:
+    NINA-W15X-SW-4.0.0-006.bin has NINA-W15X-SI-4.0.0-006.txt.
+    """
+    if signature_file is None:
+        directory, name = os.path.split(firmware_file)
+        stem = os.path.splitext(name)[0]
+        if "-SW-" not in stem:
+            return None
+        signature_file = os.path.join(directory, stem.replace("-SW-", "-SI-") + ".txt")
+    if not os.path.exists(signature_file):
+        return None
+    with open(signature_file, "r", encoding="ascii", errors="ignore") as f:
+        return "".join(f.read().split())
 
 class XModemSender:
     # XMODEM Protocol Constants
@@ -71,7 +188,6 @@ class XModemSender:
     # ODIN-W2: XMODEM-CRC16 with 128-byte packets, application at 0x08010000
     ODIN_W2_BLOCK_SIZE = 128
     ODIN_W2_ADDRESS = 0x08010000
-    ODIN_W2_BAUD_RATES = (115200, 230400, 460800, 921600)
 
     def send_file(self, filename, close=True, block_size=1024):
         """Send file using XMODEM-1K, or XMODEM with 128-byte blocks"""
@@ -500,7 +616,7 @@ class XModemSender:
 
 
 def ublox_firmware_update(port, firmware_file, baudrate=115200, debug=False, windowed=False,
-                          bootloader=False, odin_w2=False):
+                          bootloader=False, module="auto", signature_file=None, image_id=0):
     """Update u-blox module firmware using XMODEM-1K.
 
     With windowed=True the bootloader CLI is entered with AT+USYBL and the
@@ -510,19 +626,17 @@ def ublox_firmware_update(port, firmware_file, baudrate=115200, debug=False, win
     bootloader CLI (SWITCH_1 and SWITCH_2 pressed during reset) and no AT
     command is sent. The prompt is also detected when bootloader is False.
 
-    With odin_w2=True the module is an ODIN-W2: the bootloader is entered with
-    AT+UFWUPD=0,<baud> and takes 128-byte XMODEM-CRC16 packets. With bootloader
-    it must be in rescue mode (SWITCH_0 and SWITCH_1).
+    module is a name of MODULE_PROFILES, or "auto" to ask the module for its
+    model with AT+GMM. A module at the bootloader prompt cannot be asked, so auto
+    is then the u-connectXpress profile. signature_file and image_id are for
+    the modules that take a signed image.
     """
     print(f"u-blox Module Firmware Update Tool v{__version__}")
     print("=" * 40)
     if debug:
         print("[DBG] debug logging enabled")
-    if odin_w2 and windowed:
-        print("Error: ODIN-W2 has no windowed transfer")
-        return False
-    if odin_w2 and baudrate not in XModemSender.ODIN_W2_BAUD_RATES:
-        print(f"Error: ODIN-W2 baud rate must be one of {XModemSender.ODIN_W2_BAUD_RATES}")
+    if module != "auto" and module not in MODULE_PROFILES:
+        print(f"Error: Unknown module '{module}', use auto or one of {', '.join(MODULE_PROFILES)}")
         return False
 
     try:
@@ -530,6 +644,7 @@ def ublox_firmware_update(port, firmware_file, baudrate=115200, debug=False, win
         print("Connecting to module...")
         print(f"Opening serial port: {port}")
         at_serial = serial.Serial(port, 115200, timeout=5)
+        low_latency(at_serial, port)
 
         # Wait for module to be ready (opening port toggles DTR which may reset the module)
         print("Waiting for module ready...")
@@ -547,7 +662,7 @@ def ublox_firmware_update(port, firmware_file, baudrate=115200, debug=False, win
             if b"OK" in probe_resp:
                 module_ready = True
                 break
-            if probe_resp.endswith(b"> ") or (odin_w2 and probe_resp.rstrip().endswith(b">")):
+            if probe_resp.endswith(b"> ") or (module == "odin-w2" and probe_resp.rstrip().endswith(b">")):
                 # The bootloader CLI answers AT with ERROR and its prompt
                 bootloader = True
                 break
@@ -559,11 +674,40 @@ def ublox_firmware_update(port, firmware_file, baudrate=115200, debug=False, win
             at_serial.close()
             return False
 
+        if module == "auto":
+            module = DEFAULT_MODULE
+            if module_ready:
+                model = read_model(at_serial)
+                if model:
+                    module = detect_module(model)
+                    print(f"Module: {model}")
+        profile = MODULE_PROFILES[module]
+        print(f"Update procedure: {module}")
+
+        def refuse(message):
+            print(f"Error: {message}")
+            at_serial.close()
+            return False
+
+        if profile["baud_rates"] and baudrate not in profile["baud_rates"]:
+            return refuse(f"The baud rate for {module} must be one of {profile['baud_rates']}")
+        if windowed and profile["entry"] != "usyfwus":
+            return refuse(f"{module} has no windowed transfer")
+        if bootloader and profile["prompt"] is None:
+            return refuse(f"The bootloader prompt of {module} is not supported, update with AT commands")
+        signature = None
+        if profile["entry"] == "ufwupd-signed" and not bootloader:
+            signature = read_signature(firmware_file, signature_file)
+            if not signature:
+                return refuse("No signature. Give the -SI- text file of the software package with --signature")
+            if not os.path.exists(firmware_file):
+                return refuse(f"File '{firmware_file}' not found")
+
         xmodem = XModemSender.__new__(XModemSender)
         xmodem.serial = at_serial
         xmodem.debug = debug
 
-        if bootloader and odin_w2:
+        if bootloader and profile["prompt"] == "odin-w2":
             print("Module is in the bootloader, no AT command is sent")
             print(f"Starting XMODEM transfer at {baudrate} baud...")
             success = xmodem.send_file_odin_w2_cli(firmware_file, baudrate)
@@ -574,16 +718,20 @@ def ublox_firmware_update(port, firmware_file, baudrate=115200, debug=False, win
             print(f"Starting XMODEM-1K transfer at {baudrate} baud...")
             success = xmodem.send_file_cli(firmware_file, windowed, baudrate)
             at_serial.close()
-        elif odin_w2:
+        elif profile["entry"] in ("ufwupd", "ufwupd-signed"):
             # The module restarts into its bootloader without answering OK
-            print(f"Entering the ODIN-W2 bootloader at {baudrate} baud...")
-            at_serial.write(f"AT+UFWUPD=0,{baudrate}\r".encode())
+            command = f"AT+UFWUPD=0,{baudrate}"
+            if signature:
+                name = os.path.splitext(os.path.basename(firmware_file))[0][:SIGNED_NAME_MAX]
+                command += f",{image_id},{os.path.getsize(firmware_file)},{signature},{name},rwx"
+            print(f"Entering the bootloader at {baudrate} baud (AT+UFWUPD)...")
+            at_serial.write((command + "\r").encode())
             at_serial.flush()
             time.sleep(1)
             print(f"Starting XMODEM transfer at {baudrate} baud...")
             at_serial.baudrate = baudrate
             at_serial.reset_input_buffer()
-            success = xmodem.send_file(firmware_file, block_size=XModemSender.ODIN_W2_BLOCK_SIZE)
+            success = xmodem.send_file(firmware_file, block_size=profile["block_size"])
         else:
             if windowed:
                 print(f"Entering the bootloader at {baudrate} baud...")
@@ -627,8 +775,10 @@ def ublox_firmware_update(port, firmware_file, baudrate=115200, debug=False, win
                     if response and b"OK" in response:
                         version_lines = response.decode('utf-8', errors='ignore').strip().split('\n')
                         for line in version_lines:
-                            if line.strip() and line.strip() != 'OK' and not line.startswith('AT'):
-                                print(f"Firmware version: {line.strip()}")
+                            # Skip the echo and unsolicited lines like +STARTUP
+                            line = line.strip()
+                            if line and line != 'OK' and not line.startswith(('AT', '+')):
+                                print(f"Firmware version: {line}")
                                 return True
                         break
                 except Exception:
@@ -657,28 +807,34 @@ def main():
     debug = False
     windowed = False
     bootloader = False
-    odin_w2 = False
-    while args and args[0] in ("--debug", "-d", "--windowed", "-w", "--bootloader", "-b", "--odin-w2", "-o"):
+    module = "auto"
+    signature_file = None
+    flags = ("--debug", "-d", "--windowed", "-w", "--bootloader", "-b")
+    values = ("--module", "-m", "--signature", "-s")
+    while args and (args[0] in flags or (args[0] in values and len(args) > 1)):
         if args[0] in ("--debug", "-d"):
             debug = True
         elif args[0] in ("--windowed", "-w"):
             windowed = True
-        elif args[0] in ("--odin-w2", "-o"):
-            odin_w2 = True
+        elif args[0] in ("--module", "-m"):
+            module = args.pop(1).lower()
+        elif args[0] in ("--signature", "-s"):
+            signature_file = args.pop(1)
         else:
             bootloader = True
         args.pop(0)
 
     if len(args) < 2:
         print(f"XMODEM Sender for u-blox Module Firmware Updates (v{__version__})")
-        print("Usage: python xmodem.py [--debug|-d] [--windowed|-w] [--bootloader|-b] [--odin-w2|-o] <port> <firmware_file> [baud_rate]")
+        print("Usage: python xmodem.py [--debug|-d] [--windowed|-w] [--bootloader|-b] [--module|-m <name>] [--signature|-s <file>] <port> <firmware_file> [baud_rate]")
         print("       python xmodem.py --version")
         print("")
         print("Options:")
         print("  --debug, -d      Verbose protocol logging for troubleshooting")
         print("  --windowed, -w   Windowed XMODEM-1K through the bootloader (AT+USYBL), if it supports it")
         print("  --bootloader, -b Module is at the bootloader prompt (SWITCH_1 and SWITCH_2), no AT command is sent")
-        print("  --odin-w2, -o    ODIN-W2 module: AT+UFWUPD and 128-byte XMODEM packets (rescue mode with --bootloader)")
+        print(f"  --module, -m     Update procedure: auto (default, asks the module), {', '.join(MODULE_PROFILES)}")
+        print("  --signature, -s  Signature file (-SI- text file) of a signed image, default: next to the image")
         print("  --version, -v    Print tool version and exit")
         print("")
         print("Examples:")
@@ -686,7 +842,9 @@ def main():
         print("  python xmodem.py COM3 firmware.bin 115200")
         print("  python xmodem.py --windowed COM3 firmware.bin 921600")
         print("  python xmodem.py --bootloader COM3 firmware.bin 921600")
-        print("  python xmodem.py --odin-w2 COM3 ODIN-W26X.bin 921600")
+        print("  python xmodem.py COM3 ODIN-W26X.bin 921600                  (ODIN-W2 is detected)")
+        print("  python xmodem.py --module odin-w2 --bootloader COM3 ODIN-W26X.bin")
+        print("  python xmodem.py COM3 NINA-W15X-SW-5.0.0-001.bin              (signature file next to it)")
         print("  python xmodem.py --debug COM22 firmware.bin")
         return 1
 
@@ -704,7 +862,7 @@ def main():
     baudrate = int(args[2]) if len(args) > 2 else 115200
 
     success = ublox_firmware_update(port, firmware_file, baudrate, debug=debug, windowed=windowed,
-                                    bootloader=bootloader, odin_w2=odin_w2)
+                                    bootloader=bootloader, module=module, signature_file=signature_file)
     return 0 if success else 1
 
 

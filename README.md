@@ -43,9 +43,10 @@ Tools are validated against u-blox short-range modules running u-connectXpress:
 Any other u-blox module that exposes the `AT+USYFWUS=<baudrate>` AT command
 should also work, but only the modules above are CI-validated.
 
-**ODIN-W2** (ODIN-W26x, the older generation of u-connectXpress) has a
-different bootloader and is supported by the Python tool with `--odin-w2`, see
-[ODIN-W2](#odin-w2---odin-w2). This has not been run on hardware yet.
+First generation u-connectXpress modules have a different bootloader. The
+Python tool detects them and supports **ODIN-W2** (ODIN-W26x, validated on
+hardware) and **NINA-W13 / NINA-W15** (not validated on hardware yet), see
+[First generation modules](#first-generation-modules---module).
 
 ---
 
@@ -124,13 +125,14 @@ banner.
 
 ```text
 Usage: xmodem.exe        [--debug|-d] [--windowed|-w] [--bootloader|-b] <port> <firmware_file> [baud_rate]
-       python xmodem.py  [--debug|-d] [--windowed|-w] [--bootloader|-b] [--odin-w2|-o] <port> <firmware_file> [baud_rate]
+       python xmodem.py  [--debug|-d] [--windowed|-w] [--bootloader|-b] [--module|-m <name>] [--signature|-s <file>] <port> <firmware_file> [baud_rate]
 
 Options:
   --debug,      -d  Verbose protocol logging for troubleshooting
   --windowed,   -w  Windowed XMODEM-1K through the bootloader, see below
   --bootloader, -b  Module is at the bootloader prompt, no AT command is sent, see below
-  --odin-w2,    -o  ODIN-W2 module (Python tool only), see below
+  --module,     -m  Update procedure: auto (default), ucx, odin-w2, nina-w15 (Python tool only), see below
+  --signature,  -s  Signature file of a signed image (Python tool only), see below
   --version,    -v  Print tool version and exit
 ```
 
@@ -294,34 +296,54 @@ with the bootloader prompt instead of `OK`, the tools continue from step 2.
 `test_xmodem.py` covers this mode against the simulated bootloader. It has not
 been run on hardware yet; that includes the baud rate change with `r`.
 
-### ODIN-W2 (`--odin-w2`)
+### First generation modules (`--module`)
 
-ODIN-W2 modules are updated through their own bootloader, which differs from
-the one of the modules above (ODIN-W2 System Integration Manual, UBX-14040040,
-section 2.1):
+The first generation of u-connectXpress modules is updated through another
+bootloader than the modules above. The Python tool has a profile per module
+family (`MODULE_PROFILES` in `xmodem.py`) and selects it from the model that
+the module reports with `AT+GMM` (or `ATI0`). `--module <name>` selects it by
+hand, which is needed with `--bootloader` since a module at the bootloader
+prompt cannot be asked. A model that is not known gets the `ucx` profile, so
+the modules above are updated as before.
 
-| | NORA-W36, NORA-B2x, ANNA-B56 | ODIN-W2 |
-|---|---|---|
-| Entered with | `AT+USYFWUS=<baud>`, answered with `OK` | `AT+UFWUPD=0,<baud>`, the module restarts without an `OK` |
-| Packets | XMODEM-1K (1024 bytes) | XMODEM-CRC16 with 128 bytes |
-| Baud rates | 115200 to 3000000 | 115200, 230400, 460800, 921600 |
-| Flow control | none | none |
-| Bootloader prompt | `SWITCH_1` and `SWITCH_2`, `r <baud>`, `x` | rescue mode: `SWITCH_0` and `SWITCH_1` grounded during reset, `r <baud in hex>`, `x 0x8010000` |
+| Profile | Modules | Entered with | Packets | Baud rates |
+|---|---|---|---|---|
+| `ucx` | NORA-W36, NORA-B26/B27, ANNA-B56 | `AT+USYFWUS=<baud>`, answered with `OK` | XMODEM-1K | 115200 to 3000000 |
+| `odin-w2` | ODIN-W2 (ODIN-W26x) | `AT+UFWUPD=0,<baud>`, the module restarts without an `OK` | XMODEM-CRC16, 128 bytes | 115200, 230400, 460800, 921600 |
+| `nina-w15` | NINA-W13, NINA-W15 | `AT+UFWUPD=0,<baud>,<id>,<size>,<signature>,<name>,rwx` | XMODEM-CRC16, 128 bytes | 115200, 230400, 460800, 921600 |
+
+No flow control is used during the update. `--windowed` is for the `ucx`
+profile only.
 
 ```bash
-python xmodem.py --odin-w2 COM22 ODIN-W26X.bin
-python xmodem.py --odin-w2 COM22 ODIN-W26X.bin 921600
-python xmodem.py --odin-w2 --bootloader COM22 ODIN-W26X.bin 921600   # rescue mode
+python xmodem.py COM22 ODIN-W26X.bin 921600                          # ODIN-W2 is detected
+python xmodem.py --module odin-w2 --bootloader COM22 ODIN-W26X.bin 921600   # rescue mode
+python xmodem.py COM22 NINA-W15X-SW-5.0.0-001.bin                    # signature file next to the image
+python xmodem.py --signature NINA-W15X-SI-5.0.0-001.txt COM22 NINA-W15X-SW-5.0.0-001.bin
 ```
 
-The image is the application binary that is linked at 0x08010000
-(`ODIN-W26X.bin`). The bootloader and the stored settings are not changed.
-`--windowed` is not available for ODIN-W2.
+**ODIN-W2** (System Integration Manual UBX-14040040, section 2.1). The image
+is the application binary that is linked at 0x08010000. The bootloader and the
+stored settings are not changed. Rescue mode is entered by grounding
+`SWITCH_0` and `SWITCH_1` during reset, and also when the bootloader finds no
+valid application, for example after an interrupted transfer. There the tool
+sends `r <baud in hex>`, `x 0x8010000`, the image and `q`. Both modes have been
+run on an EVK-ODIN-W262: 1.7 MB in 422 s at 115200 baud and in 258 s through
+rescue mode at 921600 baud, with the FTDI latency timer at its default of
+16 ms.
 
-`test_xmodem.py` covers both ODIN-W2 modes against a simulated module. They
-have **not been run on hardware yet**. To be confirmed on a module: the time
-between the restart and the first `C`, the exact prompt of the rescue mode,
-and what the bootloader sends after the last packet.
+**NINA-W13 / NINA-W15** (System Integration Manual UBX-17005730, section 2.4).
+The image is signed. The tool takes the size from the image, the name from its
+file name and the signature from the `-SI-` text file of the software package,
+which it looks for next to the image (`NINA-W15X-SW-x.y.z-nnn.bin` has
+`NINA-W15X-SI-x.y.z-nnn.txt`) unless `--signature` is given. The image id is 0.
+This profile is covered by `test_xmodem.py` against a simulated module only.
+
+There are more first generation modules (NINA-B1, NINA-B2, NINA-B3, NINA-B4,
+ANNA-B1, ANNA-B4). They are added with an entry in `MODULE_PROFILES` after
+checking their system integration manual: several of them also use the signed
+`AT+UFWUPD`, but the packet size, baud rates and extra images (SoftDevice)
+differ.
 
 ---
 
@@ -416,8 +438,12 @@ git clone --branch 3.6.0 https://github.com/u-blox/ucx-xmodem.git
   successfully` followed by `Firmware update completed successfully!`.
 - No resume / partial-update support. A failed transfer must restart from
   block 1.
-- ODIN-W2 (`--odin-w2`) is in the Python implementation only and is not
-  validated on hardware.
+- The first generation modules (`--module`) are in the Python implementation
+  only. NINA-W13 / NINA-W15 is not validated on hardware, and their bootloader
+  prompt (`--bootloader`) is not supported.
+- With 128-byte packets the transfer time is dominated by the latency timer of
+  FTDI adapters (16 ms by default, per packet). The Python tool sets low
+  latency on Linux and prints how to change it on Windows.
 - The C implementation hard-codes the AT-mode baud at 115200 (the
   bootloader's expected default). If your module's persistent UART baud has
   been changed, restore it with `AT+UMRS` before flashing.
